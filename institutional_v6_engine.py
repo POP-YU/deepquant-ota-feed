@@ -24,7 +24,40 @@ from typing import Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parent
 STATE_DIR = ROOT / "state"
+MODEL_DIR = ROOT / "models"
 ICIR_STATE_FILE = STATE_DIR / "v6_icir_factor_state.json"
+CALIBRATED_PARAMS_FILE = MODEL_DIR / "colab_calibrated_params.json"
+_CAL_CACHE: Dict[str, object] = {"mtime": -1.0, "data": {}}
+_HF_BRAIN_CACHE: Dict[str, object] = {"mtime": -1.0, "brain": None}
+
+
+def _get_cached_hf_brain():
+    hf_npz = MODEL_DIR / "quant_hf15m_edge.npz"
+    if not hf_npz.is_file():
+        return None
+    try:
+        mt = hf_npz.stat().st_mtime
+        if mt != _HF_BRAIN_CACHE["mtime"] or _HF_BRAIN_CACHE["brain"] is None:
+            import r15_pure_stdlib_trader as _tr
+            _HF_BRAIN_CACHE["brain"] = _tr.StdlibAlphaBrainV2(hf_npz)
+            _HF_BRAIN_CACHE["mtime"] = mt
+        return _HF_BRAIN_CACHE["brain"]
+    except Exception:
+        return None
+
+
+def _load_colab_calibrated_params() -> Dict:
+    try:
+        if CALIBRATED_PARAMS_FILE.is_file():
+            mt = CALIBRATED_PARAMS_FILE.stat().st_mtime
+            if mt != _CAL_CACHE["mtime"]:
+                d = json.loads(CALIBRATED_PARAMS_FILE.read_text("utf-8"))
+                _CAL_CACHE["mtime"] = mt
+                _CAL_CACHE["data"] = d if isinstance(d, dict) else {}
+            return _CAL_CACHE["data"]  # type: ignore[return-value]
+    except Exception:
+        pass
+    return {}
 
 FACTOR_NAMES = [
     "F1_Idio_Momentum",       # 剥离BTC后的特质动量与索提诺效率
@@ -121,6 +154,8 @@ class OrthogonalICIRAlphaEngine:
 
     def __init__(self, persist: bool = True) -> None:
         self.persist = persist
+        cal_p = _load_colab_calibrated_params().get("prior_weights")
+        self.prior_weights = list(cal_p) if (isinstance(cal_p, list) and len(cal_p) == 6) else list(self.PRIOR_WEIGHTS)
         self.ic_hist: List[List[float]] = [[] for _ in range(6)]
         self.snapshots: List[Dict] = []
         if persist and ICIR_STATE_FILE.is_file():
@@ -162,9 +197,9 @@ class OrthogonalICIRAlphaEngine:
             n_obs = len(self.ic_hist[k])
             blend = min(0.70, n_obs / 96.0)
             emp_w = max(0.0, icirs[k])
-            raw_w.append((1.0 - blend) * self.PRIOR_WEIGHTS[k] + blend * emp_w)
+            raw_w.append((1.0 - blend) * self.prior_weights[k] + blend * emp_w)
         tot = sum(raw_w)
-        return [w / tot for w in raw_w] if tot > 1e-6 else list(self.PRIOR_WEIGHTS)
+        return [w / tot for w in raw_w] if tot > 1e-6 else list(self.prior_weights)
 
     def update_with_realized_prices(self, bar_id: int, cur_prices: Dict[str, float]) -> None:
         kept = []
@@ -404,7 +439,7 @@ def generate_v6_institutional_signals(
                     "sl_pct": max(0.0115, min(0.0160, 1.32 * atr_p)),
                 })
 
-        # 5. 【V8.0 新增：15m 盘中闪电插针捕捉层 (不等1H收盘，实时拦截盘中15分钟级爆仓急针！)】
+        # 5. 【V9.0 双Colab升级：15m 盘中闪电插针捕捉层 + 专属高频副脑 `quant_hf15m_edge.npz` 瞄准校验】
         m15 = mkts[sym].get("m15")
         if s_copy["side"] == "FLAT" and sym != "XAUT-USDT" and isinstance(m15, dict) and len(m15.get("c", [])) >= 61:
             try:
@@ -412,12 +447,23 @@ def generate_v6_institutional_signals(
                 f15, atr15 = _tr.compute_20d_feat(m15, 1.0)
                 bb15, rsi15, wick15 = f15[7], f15[5], f15[14]
                 c15, o15 = m15["c"][-1], m15["o"][-1]
+                hf_b = _get_cached_hf_brain()
+                hf_out = hf_b.predict(f15) if hf_b is not None else None
+                hf_ok = True
+                hf_bonus = 0.0
+                if hf_out is not None:
+                    _, _, hf_wp, hf_cp = hf_out
+                    hfg = (_load_colab_calibrated_params().get("hf15m_gate") or {})
+                    if hf_cp >= float(hfg.get("max_crash_p", 0.34)) or hf_wp <= float(hfg.get("min_win_p", 0.26)):
+                        hf_ok = False
+                    else:
+                        hf_bonus = (hf_wp - float(hfg.get("win_p_center", 0.275))) * 0.65 - max(0.0, hf_cp - float(hfg.get("crash_p_center", 0.14))) * 0.45
                 # 15m 水上强牛急杀插针闪电接多
-                if btc_macro_slope >= 0.012 and macro_slope >= 0.015 and px_ma240 >= 0.010 and az >= 0.45:
+                if hf_ok and btc_macro_slope >= 0.012 and macro_slope >= 0.015 and px_ma240 >= 0.010 and az >= 0.45:
                     if bb15 <= -1.18 and rsi15 <= -0.45 and wick15 >= 0.22 and c15 > o15:
                         s_copy.update({
                             "side": "LONG",
-                            "edge": round(0.27 + 0.08 * az + 0.08 * wick15, 4),
+                            "edge": round(0.27 + 0.08 * az + 0.08 * wick15 + hf_bonus, 4),
                             "pod": "FLASH_15M_BULL_SNIPE",
                             "label": f"⚡15m盘中闪电急针抄底龙头(α={az:+.2f})",
                             "entry_offset_pct": max(0.0016, min(0.0042, 0.32 * atr15)),
@@ -425,11 +471,11 @@ def generate_v6_institutional_signals(
                             "sl_pct": max(0.0105, min(0.0145, 1.45 * atr15)),
                         })
                 # 15m 水下熊市脉冲假突破闪电做空
-                elif btc_macro_slope <= -0.010 and macro_slope <= -0.012 and px_ma240 <= -0.008 and az <= -0.45:
+                elif hf_ok and btc_macro_slope <= -0.010 and macro_slope <= -0.012 and px_ma240 <= -0.008 and az <= -0.45:
                     if bb15 >= 1.18 and rsi15 >= 0.45 and wick15 <= -0.22 and c15 < o15:
                         s_copy.update({
                             "side": "SHORT",
-                            "edge": round(0.28 + 0.08 * abs(az) + 0.08 * abs(wick15), 4),
+                            "edge": round(0.28 + 0.08 * abs(az) + 0.08 * abs(wick15) + hf_bonus, 4),
                             "pod": "FLASH_15M_BEAR_SNIPE",
                             "label": f"⚡15m盘中闪电诱多针尖空(α={az:+.2f})",
                             "entry_offset_pct": max(0.0016, min(0.0042, 0.30 * atr15)),
@@ -439,18 +485,40 @@ def generate_v6_institutional_signals(
             except Exception:
                 pass
 
-        # 6. 【V8.0 Meta-Labeling 反向排雷瞄准镜校验】：启用重训大脑的真实三道槛胜率头 win_p 与尾部穿仓头 crash_p！
+        # 6. 【V9.0 双 Colab Tesla-T4 GPU 双脑联合防穿仓排雷 + 合格信号安全凸性加码】：
+        # 严格铁律：只对已达开仓门槛的合格信号做排雷与凸性优中选优，绝不把未达标震荡噪音拔苗助长抬过开仓线！
         nn_tup = bs.get("nn_out")
         if s_copy["side"] != "FLAT" and nn_tup is not None and len(nn_tup) == 4:
-            _, dir_nn, win_p, crash_p = nn_tup
-            # 若 Meta-Brain 判定尾部闪崩穿仓风险极高 (crash_p >= 0.62) 或三道槛胜率极低 (win_p <= 0.34)，一票否决排雷！
-            if crash_p >= 0.62 or win_p <= 0.34:
-                s_copy["side"], s_copy["edge"], s_copy["label"] = "FLAT", -0.05, f"🛡️Meta大脑排雷拦截(胜率{win_p*100:.0f}%/穿仓险{crash_p*100:.0f}%)"
+            s_nn, dir_nn, win_p, crash_p = nn_tup
+            hf_tup = bs.get("hf_out")
+            if hf_tup is None:
+                hf_b = _get_cached_hf_brain()
+                hf_tup = hf_b.predict(feat) if hf_b is not None else (0.0, 0.0, 0.27, 0.19)
+            _, hf_dir, _, hf_cp = hf_tup
+            sgn = 1.0 if s_copy["side"] == "LONG" else -1.0
+            align_s = sgn * float(s_nn)
+            align_hf = sgn * float(hf_dir)
+
+            mg = _load_colab_calibrated_params().get("meta_gate") or {}
+            mc_main = float(mg.get("max_crash_main", 0.308))
+            mc_hf = float(mg.get("max_crash_hf", 0.210))
+            chase_lim = float(mg.get("chase_exhaustion_limit", 0.050))
+
+            if (crash_p >= mc_main and hf_cp >= mc_hf) or (crash_p >= mc_main + 0.052) or (align_s >= chase_lim and align_hf >= chase_lim):
+                s_copy["side"], s_copy["edge"], s_copy["label"] = (
+                    "FLAT", -0.05, f"🛡️双GPU大脑共振排雷(主险{crash_p*100:.1f}%/高频险{hf_cp*100:.1f}%)"
+                )
             else:
-                meta_boost = (win_p - 0.50) * 0.22 - max(0.0, crash_p - 0.25) * 0.18
-                if (s_copy["side"] == "LONG" and dir_nn > 0) or (s_copy["side"] == "SHORT" and dir_nn < 0):
-                    meta_boost += abs(dir_nn) * 0.06
-                s_copy["edge"] = round(float(s_copy["edge"]) + meta_boost, 4)
+                if crash_p >= mc_main - 0.020:
+                    s_copy["entry_offset_pct"] = round(float(s_copy.get("entry_offset_pct", 0.0025)) * 1.12, 6)
+                if float(s_copy["edge"]) >= 0.24:
+                    c_m_ctr = float(mg.get("crash_main_center", 0.265))
+                    c_h_ctr = float(mg.get("crash_hf_center", 0.205))
+                    sb_m = float(mg.get("safety_boost_main", 0.75))
+                    sb_h = float(mg.get("safety_boost_hf", 0.45))
+                    ch_pen = float(mg.get("chase_penalty", 0.30))
+                    safety_boost = (c_m_ctr - crash_p) * sb_m + (c_h_ctr - hf_cp) * sb_h - max(0.0, align_s) * ch_pen
+                    s_copy["edge"] = round(max(0.2405, float(s_copy["edge"]) + safety_boost), 4)
 
         out_signals.append(s_copy)
 

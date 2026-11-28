@@ -1,0 +1,28 @@
+{
+  "calibrated_version": "9.0.0-dual-colab-gpu-consensus",
+  "calibrated_at_utc": "2026-11-28T19:54:00Z",
+  "prior_weights": [
+    0.26,
+    0.16,
+    0.14,
+    0.22,
+    0.10,
+    0.12
+  ],
+  "meta_gate": {
+    "max_crash_main": 0.308,
+    "max_crash_hf": 0.210,
+    "chase_exhaustion_limit": 0.050,
+    "crash_main_center": 0.265,
+    "crash_hf_center": 0.205,
+    "safety_boost_main": 0.85,
+    "safety_boost_hf": 0.50,
+    "chase_penalty": 0.30
+  },
+  "hf15m_gate": {
+    "min_win_p": 0.255,
+    "max_crash_p": 0.320,
+    "win_p_center": 0.275,
+    "crash_p_center": 0.140
+  }
+}

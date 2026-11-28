@@ -1,11 +1,23 @@
 {
-  "version": "8.0.0",
-  "brain_generation": 5,
-  "published_at_utc": "2026-11-28T18:11:34Z",
+  "version": "9.0.9",
+  "brain_generation": 9,
+  "published_at_utc": "2026-11-28T19:55:21Z",
   "files": {
     "models/quant_alpha_edge.npz": {
-      "sha256": "bcb7bab1620c71de0595706996df2f1547a3db08cbdaad7cfcf8b9b0e22233ec",
-      "size": 25228
+      "sha256": "f1e36870d15d995ce68acba0f160fad49ddb5f4db7953a66956db04351893ff0",
+      "size": 159697
+    },
+    "models/quant_hf15m_edge.npz": {
+      "sha256": "7bdd60b8b51151db91654327847937bff5cbaf46b2cbee72cca8dee93cd38df8",
+      "size": 114494
+    },
+    "models/policy_brain_edge.npz": {
+      "sha256": "3a640fac1428a6298b0b39dd4ffe5e3a1443573772c4248190b5548206e12c29",
+      "size": 2418123
+    },
+    "models/colab_calibrated_params.json": {
+      "sha256": "7dd98110407e8f2b2abaf3515deb51a80f3c950d66f187b5f5945741ed1131fd",
+      "size": 584
     },
     "intel_vault/quant_strategy_signals.json": {
       "sha256": "1c546fea29cc6dd52b1890399714212134a789e0920e4b58b391ae01a27c7e16",
@@ -16,16 +28,16 @@
       "size": 350190
     },
     "deepquant_self_evolver.py": {
-      "sha256": "944a0d7307a973212c2bb1d4388558b4d30d0ed8059505eb01489c26aa11a5dd",
-      "size": 21594
+      "sha256": "796db77ef00144d87a71fd6437dd27f751748dfaf00d86995ae61ef3b0bee762",
+      "size": 21895
     },
     "institutional_v6_engine.py": {
-      "sha256": "e0e1107748c6827e30b30ba631889431a0472c8af22ebfafe9fa28e63468c1dd",
-      "size": 22090
+      "sha256": "32bca04baeecbcf0a1587d1d850e158aa998ac38969af8972a22e2eb4a04b2d4",
+      "size": 25428
     },
     "r15_pure_stdlib_trader.py": {
-      "sha256": "5c01e2c90d21f36bb8c2c15538d78f9ef486edc9c12437da075871c29f529f41",
-      "size": 93066
+      "sha256": "3e517e9c4bcacd3e10a0a0cd4964f49fef51d0c46236dc87b302292e3b31d299",
+      "size": 95230
     },
     "deepquant_studio_app.py": {
       "sha256": "ee6521e12e56b287a1757093a433d01b0aa76831f0c91f99345606e7b7330afa",

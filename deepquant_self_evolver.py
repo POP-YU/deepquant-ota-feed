@@ -274,10 +274,12 @@ class OnlineSelfLearner:
 # 2. 手机一连上网全自动无感 OTA 热更新引擎 (AutonomousOTAUpdater)
 # ============================================================================
 def _validate_npz_brain(npz_path: Path) -> bool:
-    """冒烟验证下载的新一代 .npz 大脑权重完整且包含 20 维门控残差层"""
+    """冒烟验证下载的新一代 .npz 双核大脑权重（20维微观Alpha核 + 8192维FinBERT政策情绪核）"""
     try:
         with zipfile.ZipFile(npz_path, "r") as zf:
             names = set(zf.namelist())
+            if npz_path.name == "policy_brain_edge.npz":
+                return {"w1.npy", "b1.npy", "w2.npy", "b2.npy"}.issubset(names)
             required = {"feat_mean.npy", "feat_std.npy", "w1.npy", "b1.npy", "w2.npy", "b2.npy", "w3.npy", "b3.npy", "gw.npy", "gb.npy"}
             return required.issubset(names)
     except Exception:
@@ -469,6 +471,9 @@ def main() -> None:
     if args.build_manifest:
         tracked = [
             "models/quant_alpha_edge.npz",
+            "models/quant_hf15m_edge.npz",
+            "models/policy_brain_edge.npz",
+            "models/colab_calibrated_params.json",
             "intel_vault/quant_strategy_signals.json",
             "intel_vault/omni_harvest_latest.json",
             "deepquant_self_evolver.py",

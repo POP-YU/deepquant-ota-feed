@@ -585,8 +585,47 @@ UNIVERSE = [
 ASSET_META = {u[0]: u for u in UNIVERSE}
 
 
+def _score_policy_brain_panic(headlines: List[str]) -> float:
+    """零 Token 费调用 Colab FinBERT 蒸馏核 `policy_brain_edge.npz` (8192->160->5 FP16) 评估宏观黑天鹅恐慌度"""
+    p_path = MODEL_DIR / "policy_brain_edge.npz"
+    if not headlines or not p_path.is_file():
+        return 0.0
+    try:
+        arrs = load_npz_arrays(p_path)
+        w1 = unpack_floats(arrs["w1"][1], arrs["w1"][2])
+        b1 = unpack_floats(arrs["b1"][1], arrs["b1"][2])
+        w2 = unpack_floats(arrs["w2"][1], arrs["w2"][2])
+        b2 = unpack_floats(arrs["b2"][1], arrs["b2"][2])
+        H = len(b1)
+        text = " ".join(headlines[:4]).lower()
+        cleaned = "".join(ch if (ch.isalnum() or "\u4e00" <= ch <= "\u9fff") else " " for ch in text)
+        toks = cleaned.split()
+        grams = toks + [f"{toks[i]}_{toks[i+1]}" for i in range(len(toks) - 1)]
+        sparse: Dict[int, float] = {}
+        for g in grams:
+            hv = 2166136261
+            for b in g.encode("utf-8"):
+                hv = ((hv ^ b) * 16777619) & 0xFFFFFFFF
+            idx = hv % 8192
+            sparse[idx] = sparse.get(idx, 0.0) + (1.0 if ((hv >> 16) & 1) == 0 else -1.0)
+        norm = math.sqrt(sum(v * v for v in sparse.values()))
+        if norm < 1e-6:
+            return 0.0
+        h1_lin = list(b1)
+        for idx, val in sparse.items():
+            vn = val / norm
+            base = idx * H
+            for j in range(H):
+                h1_lin[j] += vn * w1[base + j]
+        h1 = [_silu(x) for x in h1_lin]
+        out4 = b2[4] + sum(h1[j] * w2[j * 5 + 4] for j in range(H))
+        return _sigmoid(out4)
+    except Exception:
+        return 0.0
+
+
 def fetch_polymarket_and_depeg(okx_tk: Dict[str, Dict]) -> Dict:
-    """监测 USDC-USDT 稳定币脱锚黑天鹅 + Polymarket 宏观分歧度"""
+    """监测 USDC-USDT 稳定币脱锚黑天鹅 + Polymarket 宏观分歧度 + FinBERT 蒸馏政策核恐慌度"""
     usdc_px = float((okx_tk.get("USDC-USDT") or {}).get("last") or 1.0)
     depeg_bps = abs(usdc_px - 1.0) * 10000.0
     depeg_emergency = (depeg_bps >= 65.0)
@@ -596,8 +635,11 @@ def fetch_polymarket_and_depeg(okx_tk: Dict[str, Dict]) -> Dict:
     try:
         raw = json.loads(http_get("https://gamma-api.polymarket.com/events?active=true&closed=false&order=volume24hr&ascending=false&limit=8", timeout=4.0).decode("utf-8", "ignore"))
         notes = []
+        titles_all = []
         for ev in raw:
             t = str(ev.get("title", "")).strip()
+            if t:
+                titles_all.append(t)
             mkts = ev.get("markets") or []
             if not mkts:
                 continue
@@ -610,6 +652,10 @@ def fetch_polymarket_and_depeg(okx_tk: Dict[str, Dict]) -> Dict:
                     notes.append(f"{q}:{p0*100:.0f}%")
                     # p0 越接近 0.50 代表宏观多空分歧最剧烈，极易上下双插针！
                     uncertainty = max(uncertainty, 1.0 - abs(p0 - 0.50) * 2.0)
+        if titles_all:
+            fb_panic = _score_policy_brain_panic(titles_all)
+            if fb_panic >= 0.65:
+                uncertainty = max(uncertainty, round((fb_panic - 0.40) * 1.2, 2))
         if notes:
             summary = " | ".join(notes[:2])
     except Exception:
@@ -1169,7 +1215,15 @@ def _autonomous_bootstrap_and_ota() -> None:
     sd = Path("/sdcard/deepquant")
     studio_changed = False
     if sd.is_dir():
-        for rel in ("deepquant_self_evolver.py", "institutional_v6_engine.py", "deepquant_studio_app.py", "models/quant_alpha_edge.npz"):
+        for rel in (
+            "deepquant_self_evolver.py",
+            "institutional_v6_engine.py",
+            "deepquant_studio_app.py",
+            "models/quant_alpha_edge.npz",
+            "models/quant_hf15m_edge.npz",
+            "models/policy_brain_edge.npz",
+            "models/colab_calibrated_params.json",
+        ):
             src, dst = sd / rel, ROOT / rel
             if src.is_file() and (not dst.is_file() or src.stat().st_mtime > dst.stat().st_mtime + 1.0):
                 try:
