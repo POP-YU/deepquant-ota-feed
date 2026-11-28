@@ -1093,7 +1093,7 @@ def _autonomous_bootstrap_and_ota() -> None:
     sd = Path("/sdcard/deepquant")
     studio_changed = False
     if sd.is_dir():
-        for rel in ("deepquant_self_evolver.py", "deepquant_studio_app.py", "models/quant_alpha_edge.npz"):
+        for rel in ("deepquant_self_evolver.py", "institutional_v6_engine.py", "deepquant_studio_app.py", "models/quant_alpha_edge.npz"):
             src, dst = sd / rel, ROOT / rel
             if src.is_file() and (not dst.is_file() or src.stat().st_mtime > dst.stat().st_mtime + 1.0):
                 try:
@@ -1208,15 +1208,15 @@ def run_v5_cycle(initial_capital: float) -> None:
     in_breaker = now_ts < float(state.get("circuit_breaker_until_ts", 0.0))
 
     # BTC 宏观锚点提取 (含 144H 周线牛熊总闸门)
-    btc_trend_reg, btc_r12_z, btc_macro_slope = 0.0, 0.0, 0.0
+    btc_trend_reg, btc_r12_z, btc_macro_slope, btc_er20 = 0.0, 0.0, 0.0, 0.25
     btc_m_ref = mkts.get("BTC-USDT")
     if btc_m_ref is not None:
         m61_b = {k: btc_m_ref[k][-61:] for k in ("o", "h", "l", "c", "v")}
         bf, _ = compute_20d_feat(m61_b, 1.0)
         bsc = compute_macro_and_pca_residual(btc_m_ref, None)
-        btc_trend_reg, btc_r12_z, btc_macro_slope = bf[11], bf[3], bsc["macro_slope"]
+        btc_trend_reg, btc_r12_z, btc_macro_slope, btc_er20 = bf[11], bf[3], bsc["macro_slope"], bf[9]
 
-    # 全资产四象限信号扫描 + 手机本地在线自学习与全网防坑反射校准
+    # 全资产四象限信号扫描 + V6 幻方级正交 ICIR 6因子合成 + 手机本地在线自学习
     signals: List[Dict] = []
     sig_map: Dict[str, Dict] = {}
     for sym, m in mkts.items():
@@ -1225,10 +1225,26 @@ def run_v5_cycle(initial_capital: float) -> None:
         sc = compute_macro_and_pca_residual(m, btc_m_ref if sym != "BTC-USDT" else None)
         nn_out = a_brain.predict(feat)
         sig = evaluate_all_weather_signal(sym, m61, feat, atr_p, nn_out, btc_trend_reg, btc_r12_z, m["plumb"], macro_guard["uncertainty"], sc, btc_macro_slope)
-        sig.update({"sym": sym, "name": ASSET_META[sym][1], "bid1": m["bid1"], "ask1": m["ask1"], "atr_pct": atr_p, "feat": feat, "macro_slope": sc["macro_slope"], "plumb": m["plumb"]})
+        sig.update({
+            "sym": sym, "name": ASSET_META[sym][1], "bid1": m["bid1"], "ask1": m["ask1"],
+            "atr_pct": atr_p, "feat": feat, "macro_slope": sc["macro_slope"],
+            "px_vs_ma240": sc["px_vs_ma240"], "lower_sweep": sc["lower_sweep"],
+            "upper_sweep": sc["upper_sweep"], "pca_resid": sc["pca_resid_z"],
+            "nn_out": nn_out, "plumb": m["plumb"],
+        })
         signals.append(sig)
         sig_map[sym] = sig
-    signals.sort(key=lambda x: x["edge"], reverse=True)
+
+    try:
+        import institutional_v6_engine as v6_inst
+        icir_eng = v6_inst.OrthogonalICIRAlphaEngine(persist=True)
+        signals = v6_inst.generate_v6_institutional_signals(
+            int(now_ts // 3600), mkts, sig_map, icir_eng, btc_macro_slope, btc_er20, max(500.0, eq)
+        )
+        for s_item in signals:
+            sig_map[s_item["sym"]] = s_item
+    except Exception:
+        signals.sort(key=lambda x: x["edge"], reverse=True)
 
     adaptive_edge_floor = 0.18
     local_evo_gen = 1
@@ -1406,7 +1422,23 @@ def run_v5_cycle(initial_capital: float) -> None:
                 continue
 
             avail_pool = max(0.0, float(state["cash_rmb"]) + float(state.get("earn_subscribed_rmb", 0.0)) - locked_vault)
-            alloc = round(min(avail_pool * 0.92, slot_rmb * (0.85 if side == "SHORT" else 1.0)), 2)
+            # V6 Ledoit-Wolf 收缩协方差矩阵与目标波动率风险预算分配 (淘汰 1/N 草台平分！)
+            cov_alloc = slot_rmb * (0.85 if side == "SHORT" else 1.0)
+            try:
+                import institutional_v6_engine as v6_inst
+                if state["positions"]:
+                    ex_syms = list(state["positions"].keys())
+                    ex_sides = {p["side"] for p in state["positions"].values()}
+                    if side in ex_sides and "XAUT-USDT" not in (sym, ex_syms[0]) and s_row["edge"] < 0.38:
+                        continue
+                close_hist = {k_s: m_v["c"][-98:] for k_s, m_v in mkts.items()}
+                legs = [(k_p, v_p["side"], 0.25) for k_p, v_p in state["positions"].items()] + [(sym, side, float(s_row["edge"]))]
+                w_map = v6_inst.compute_ledoit_wolf_risk_weights(close_hist, legs)
+                if sym in w_map:
+                    cov_alloc = tradable_eq * kelly_m * max(0.45, min(0.86, w_map[sym]))
+            except Exception:
+                pass
+            alloc = round(min(avail_pool * 0.92, cov_alloc), 2)
             if alloc < 42.0:
                 continue
 

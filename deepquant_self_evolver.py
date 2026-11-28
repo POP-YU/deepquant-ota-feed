@@ -456,6 +456,7 @@ def main() -> None:
             "intel_vault/quant_strategy_signals.json",
             "intel_vault/omni_harvest_latest.json",
             "deepquant_self_evolver.py",
+            "institutional_v6_engine.py",
             "r15_pure_stdlib_trader.py",
             "deepquant_studio_app.py",
         ]
