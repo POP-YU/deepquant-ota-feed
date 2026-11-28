@@ -1,19 +1,19 @@
 {
-  "version": "5.5.3",
-  "brain_generation": 2,
-  "published_at_utc": "2026-11-28T16:12:23Z",
+  "version": "5.5.4",
+  "brain_generation": 3,
+  "published_at_utc": "2026-11-28T16:13:40Z",
   "files": {
     "models/quant_alpha_edge.npz": {
-      "sha256": "1c971b2dd4cac96bdc4a372f9fa71c336740b402d58c27ef10db0eb142b9620f",
-      "size": 114476
+      "sha256": "a89c41021b04dc71a498ee430590c797aca0a3cd7455c962c7ab754cc2614b29",
+      "size": 114483
     },
     "intel_vault/quant_strategy_signals.json": {
-      "sha256": "841615a8c97e08fed42d89d1a29e0a52b1ca3b231a80b9b3237dd9da491ada0e",
+      "sha256": "8ed3af66a46c78aec7778356ddcd7443a78852185bf1f77b1e95c4cfcf601781",
       "size": 1871
     },
     "intel_vault/omni_harvest_latest.json": {
-      "sha256": "8517b049ade22569373f1e13ae66c202224c1842b170786f9aa60d39fb585c29",
-      "size": 471464
+      "sha256": "e64f47373f3f46663244993b340300822285476be412a5f9f6cc4bcb32ed0cf8",
+      "size": 357056
     },
     "deepquant_self_evolver.py": {
       "sha256": "9c0c4ab5803c77e0a807d2028a023b8953961bda38dc9409dfcb5a71e0d73c98",
