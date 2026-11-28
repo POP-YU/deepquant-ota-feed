@@ -1223,6 +1223,7 @@ def _autonomous_bootstrap_and_ota() -> None:
             "models/quant_hf15m_edge.npz",
             "models/policy_brain_edge.npz",
             "models/colab_calibrated_params.json",
+            "models/omni_scenario_matrix.json",
         ):
             src, dst = sd / rel, ROOT / rel
             if src.is_file() and (not dst.is_file() or src.stat().st_mtime > dst.stat().st_mtime + 1.0):
@@ -1458,11 +1459,12 @@ def run_v5_cycle(initial_capital: float) -> None:
 
         if (not pos.get("tp1_done", False)) and pnl_pct >= float(pos.get("tp1_pct", 0.015)):
             okx.cancel_server_sl(sym, side, str(pos.get("sl_algo_id", "")))
-            if float(pos["margin_rmb"]) * 0.30 >= 35.0:
-                part_u = round(float(pos["units"]) * 0.30, 6)
+            lock_frac = float(pos.get("tp1_lock_frac", 0.30))
+            if float(pos["margin_rmb"]) * lock_frac >= 35.0:
+                part_u = round(float(pos["units"]) * lock_frac, 6)
                 _, exec_px = okx.close_position_live(sym, side, part_u, bid1, ask1, urgent=False)
-                part_m = round(float(pos["margin_rmb"]) * 0.30, 2)
-                part_n = round(float(pos.get("notional_rmb", pos["margin_rmb"])) * 0.30, 2)
+                part_m = round(float(pos["margin_rmb"]) * lock_frac, 2)
+                part_n = round(float(pos.get("notional_rmb", pos["margin_rmb"])) * lock_frac, 2)
                 payout = round(part_m + part_n * (pnl_pct - 0.0005), 2)
                 state["cash_rmb"] = round(float(state["cash_rmb"]) + payout, 2)
                 pos["realized_part_rmb"] = round(float(pos.get("realized_part_rmb", 0.0)) + payout, 2)
@@ -1473,7 +1475,7 @@ def run_v5_cycle(initial_capital: float) -> None:
                 be_px = round(ep * 1.0035 if side == "LONG" else ep * 0.9965, 6)
                 pos["sl_price"] = be_px
                 pos["sl_algo_id"] = okx.place_server_sl(sym, side, float(pos["units"]), be_px)
-                actions.append(f"💰 [30%锁利+70%保本奔跑] [{sym} {side}] 落袋 {payout:.1f}元！70%余仓已挂保本单@{be_px:.4f}")
+                actions.append(f"💰 [{int(lock_frac*100)}%锁利+{100-int(lock_frac*100)}%保本奔跑] [{sym} {side}] 落袋 {payout:.1f}元！余仓已挂保本单@{be_px:.4f}")
             else:
                 _, exec_px = okx.close_position_live(sym, side, float(pos["units"]), bid1, ask1, urgent=False)
                 payout = round(float(pos["margin_rmb"]) * (1.0 + pnl_pct - 0.0005), 2)
@@ -1520,8 +1522,22 @@ def run_v5_cycle(initial_capital: float) -> None:
     concept_drift_alert = (len(recent_rets) >= 10 and (sum(recent_rets) / len(recent_rets)) < -0.35)
     if concept_drift_alert:
         kelly_m *= 0.50
-        actions.append("🧬 [概念漂移自校准] 近期期望偏弱，已自动半仓防守并联动本地自学习+云端每12h自动重训OTA无感换脑！")
+        actions.append("🧬 [概念漂移自校准] 近期期望偏弱，已自动半仓防守并联动本地自学习+云端无限GPU自动重训OTA无感换脑！")
     max_slots = 1 if tradable_eq < 1100.0 else (2 if tradable_eq < 6000.0 else 3)
+    omni_prof: Dict[str, object] = {}
+    try:
+        import institutional_v6_engine as _v6p
+        min_f_ann = min((m["plumb"]["funding_ann_pct"] for s, m in mkts.items() if s != "XAUT-USDT"), default=0.0)
+        b_vsqz = float(sig_map["BTC-USDT"]["feat"][8]) if "BTC-USDT" in sig_map else 0.0
+        is_wknd = datetime.now(timezone.utc).weekday() >= 5
+        cur_regime = _v6p.classify_live_scenario_regime(
+            btc_macro_slope, btc_er20, b_vsqz, max_fund_ann, min_f_ann, float(macro_guard["depeg_bps"]), float(macro_guard["uncertainty"]), is_wknd
+        )
+        omni_prof = _v6p.get_capital_and_regime_profile(eq, cur_regime)
+        max_slots = int(omni_prof.get("max_slots", max_slots))
+        adaptive_edge_floor = round(max(0.165, min(0.275, adaptive_edge_floor + float(omni_prof.get("edge_floor_delta", 0.0)))), 4)
+    except Exception:
+        pass
     slot_rmb = (tradable_eq * kelly_m) / max_slots
 
     live_ex_count = len(real_coins) + len(real_swaps)
@@ -1547,6 +1563,9 @@ def run_v5_cycle(initial_capital: float) -> None:
                 break
             sym, side = s_row["sym"], s_row["side"]
             if side == "FLAT" or sym in state["positions"] or sym in cd_map_active or s_row["edge"] < adaptive_edge_floor:
+                continue
+            # 大资金体量舱自动聚焦顶级深度池防滑点冲击 (Tier-1 Liquidity Filter)
+            if float(omni_prof.get("tier1_liquid_only", 0.0)) > 0.5 and sym not in ("BTC-USDT", "ETH-USDT", "SOL-USDT", "BNB-USDT", "XRP-USDT", "XAUT-USDT"):
                 continue
             # 开仓前流动性点差检查 (防盘口枯竭时误挂单)
             sp_open_bps = (s_row["ask1"] - s_row["bid1"]) / max(s_row["bid1"], 1e-8) * 10000.0
@@ -1592,8 +1611,11 @@ def run_v5_cycle(initial_capital: float) -> None:
             if float(state["cash_rmb"]) < alloc:
                 continue
 
+            eff_off = float(s_row.get("entry_offset_pct", 0.002)) * float(omni_prof.get("offset_mult", 1.0))
+            eff_tp1 = float(s_row["tp1_pct"]) * float(omni_prof.get("tp_mult", 1.0))
+            eff_sl = float(s_row["sl_pct"]) * float(omni_prof.get("sl_mult", 1.0))
             ok_o, msg_o, fill_px, fill_u, used_u = okx.open_position_maker_twap(
-                sym, side, alloc / USD_CNY_RATE, s_row["bid1"], s_row["ask1"], s_row["plumb"]["micro_price"], float(s_row.get("entry_offset_pct", 0.002)), notional_mult=notional_mult
+                sym, side, alloc / USD_CNY_RATE, s_row["bid1"], s_row["ask1"], s_row["plumb"]["micro_price"], eff_off, notional_mult=notional_mult
             )
             if not ok_o or used_u <= 0:
                 actions.append(f"🛡️ [{sym}] {msg_o}")
@@ -1601,7 +1623,7 @@ def run_v5_cycle(initial_capital: float) -> None:
 
             used_rmb = round(min(alloc, used_u * USD_CNY_RATE), 2) if okx.is_exchange_active else alloc
             notional_rmb = round(used_rmb * notional_mult, 2)
-            sl_px = round(fill_px * (1.0 - s_row["sl_pct"]) if side == "LONG" else fill_px * (1.0 + s_row["sl_pct"]), 6)
+            sl_px = round(fill_px * (1.0 - eff_sl) if side == "LONG" else fill_px * (1.0 + eff_sl), 6)
             algo_id = okx.place_server_sl(sym, side, fill_u, sl_px)
             # 【三单原子生死栓 ATOMIC_3_ORDER_GUARD】：实盘若连续 2 次未挂上服务端止损单，立即市价平仓回滚，绝不 1 秒裸奔！
             if okx.is_exchange_active and not algo_id:
@@ -1613,7 +1635,8 @@ def run_v5_cycle(initial_capital: float) -> None:
             state["positions"][sym] = {
                 "side": side, "pod": s_row["pod"], "label": f"{s_row['label']} | {barbell_tag}",
                 "units": round(fill_u, 6), "entry_price": round(fill_px, 6), "best_price": round(fill_px, 6),
-                "margin_rmb": used_rmb, "notional_rmb": notional_rmb, "orig_cost_rmb": used_rmb, "tp1_pct": s_row["tp1_pct"],
+                "margin_rmb": used_rmb, "notional_rmb": notional_rmb, "orig_cost_rmb": used_rmb, "tp1_pct": round(eff_tp1, 5),
+                "tp1_lock_frac": float(omni_prof.get("tp1_lock_frac", 0.30)),
                 "tp1_done": False, "realized_part_rmb": 0.0, "sl_price": sl_px, "sl_algo_id": algo_id,
                 "entry_ts": now_ts, "entry_time": f"{datetime.now():%Y-%m-%d %H:%M:%S}",
             }

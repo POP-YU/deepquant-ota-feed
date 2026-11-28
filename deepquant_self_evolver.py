@@ -474,6 +474,7 @@ def main() -> None:
             "models/quant_hf15m_edge.npz",
             "models/policy_brain_edge.npz",
             "models/colab_calibrated_params.json",
+            "models/omni_scenario_matrix.json",
             "intel_vault/quant_strategy_signals.json",
             "intel_vault/omni_harvest_latest.json",
             "deepquant_self_evolver.py",

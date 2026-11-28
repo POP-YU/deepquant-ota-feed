@@ -6,23 +6,23 @@
     0.16,
     0.14,
     0.22,
-    0.10,
+    0.1,
     0.12
   ],
   "meta_gate": {
     "max_crash_main": 0.308,
-    "max_crash_hf": 0.210,
-    "chase_exhaustion_limit": 0.050,
+    "max_crash_hf": 0.2341,
+    "chase_exhaustion_limit": 0.05,
     "crash_main_center": 0.265,
-    "crash_hf_center": 0.205,
+    "crash_hf_center": 0.1806,
     "safety_boost_main": 0.85,
-    "safety_boost_hf": 0.50,
-    "chase_penalty": 0.30
+    "safety_boost_hf": 0.5,
+    "chase_penalty": 0.3
   },
   "hf15m_gate": {
     "min_win_p": 0.255,
-    "max_crash_p": 0.320,
+    "max_crash_p": 0.32,
     "win_p_center": 0.275,
-    "crash_p_center": 0.140
+    "crash_p_center": 0.14
   }
 }

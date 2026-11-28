@@ -27,8 +27,107 @@ STATE_DIR = ROOT / "state"
 MODEL_DIR = ROOT / "models"
 ICIR_STATE_FILE = STATE_DIR / "v6_icir_factor_state.json"
 CALIBRATED_PARAMS_FILE = MODEL_DIR / "colab_calibrated_params.json"
+OMNI_MATRIX_FILE = MODEL_DIR / "omni_scenario_matrix.json"
 _CAL_CACHE: Dict[str, object] = {"mtime": -1.0, "data": {}}
+_OMNI_CACHE: Dict[str, object] = {"mtime": -1.0, "data": {}}
 _HF_BRAIN_CACHE: Dict[str, object] = {"mtime": -1.0, "brain": None}
+
+# 八大市场环境与黑天鹅情景标准枚举
+SCENARIO_REGIMES = (
+    "R1_PARABOLIC_BULL",     # 逼空单边主升牛
+    "R2_WATERFALL_BEAR",     # 连环去杠杆瀑布熊
+    "R3_CHOPPY_GRINDER",     # 窄幅死水绞肉震荡 (ER20 < 0.20)
+    "R4_WHIPSAW_STOPHUNT",   # 高波动上下双插针画门洗盘
+    "R5_FUNDING_EUPHORIA",   # 多头狂热高正费率套利/防崩态
+    "R6_SHORT_SQUEEZE_TRAP", # 极端负费率空头拥挤逼空态
+    "R7_MACRO_DEPEG_SHOCK",  # 稳定币脱锚/宏观核弹避险黄金态
+    "R8_WEEKEND_ILLIQUID",   # 周末/假期低流动性薄盘防偷袭态
+)
+
+
+def _load_omni_scenario_matrix() -> Dict:
+    try:
+        if OMNI_MATRIX_FILE.is_file():
+            mt = OMNI_MATRIX_FILE.stat().st_mtime
+            if mt != _OMNI_CACHE["mtime"]:
+                d = json.loads(OMNI_MATRIX_FILE.read_text("utf-8"))
+                _OMNI_CACHE["mtime"] = mt
+                _OMNI_CACHE["data"] = d if isinstance(d, dict) else {}
+            return _OMNI_CACHE["data"]  # type: ignore[return-value]
+    except Exception:
+        pass
+    return {}
+
+
+def classify_live_scenario_regime(
+    btc_macro_slope: float,
+    btc_er20: float,
+    btc_vol_sqz: float = 0.0,
+    max_funding_ann: float = 0.0,
+    min_funding_ann: float = 0.0,
+    depeg_bps: float = 0.0,
+    macro_uncertainty: float = 0.0,
+    is_weekend: bool = False,
+) -> str:
+    """实时判定当前所处的八大市场环境/极端黑天鹅情景"""
+    if depeg_bps >= 45.0 or macro_uncertainty >= 0.72:
+        return "R7_MACRO_DEPEG_SHOCK"
+    if min_funding_ann <= -35.0:
+        return "R6_SHORT_SQUEEZE_TRAP"
+    if max_funding_ann >= 42.0 and btc_macro_slope > 0:
+        return "R5_FUNDING_EUPHORIA"
+    if btc_vol_sqz >= 0.55 and btc_er20 < 0.26:
+        return "R4_WHIPSAW_STOPHUNT"
+    if btc_macro_slope >= 0.016 and btc_er20 >= 0.28:
+        return "R1_PARABOLIC_BULL"
+    if btc_macro_slope <= -0.014 and btc_er20 >= 0.26:
+        return "R2_WATERFALL_BEAR"
+    if is_weekend and btc_er20 < 0.28:
+        return "R8_WEEKEND_ILLIQUID"
+    if btc_er20 < 0.20:
+        return "R3_CHOPPY_GRINDER"
+    return "R1_PARABOLIC_BULL" if btc_macro_slope >= 0 else "R2_WATERFALL_BEAR"
+
+
+def get_capital_and_regime_profile(cur_eq_rmb: float, regime: str) -> Dict[str, float]:
+    """
+    五档资金体量 (¥500微盘 -> ¥100万+巨鲸盘) × 八大情景 × 多盘口自适应执行参数合成器：
+    自动吸收双 Colab GPU 无限代进化写出的 `omni_scenario_matrix.json` 最优基因！
+    """
+    if cur_eq_rmb < 2200.0:
+        cap_tier = "T1_MICRO_500_2K"
+        def_slots, def_twap_u, def_lock_frac, impact_cap = 1, 500.0, 0.45, 0.94
+    elif cur_eq_rmb < 25000.0:
+        cap_tier = "T2_SMALL_2K_25K"
+        def_slots, def_twap_u, def_lock_frac, impact_cap = 2, 480.0, 0.30, 0.94
+    elif cur_eq_rmb < 180000.0:
+        cap_tier = "T3_MEDIUM_25K_180K"
+        def_slots, def_twap_u, def_lock_frac, impact_cap = 3, 850.0, 0.30, 0.88
+    elif cur_eq_rmb < 800000.0:
+        cap_tier = "T4_LARGE_180K_800K"
+        def_slots, def_twap_u, def_lock_frac, impact_cap = 3, 1500.0, 0.35, 0.80
+    else:
+        cap_tier = "T5_WHALE_800K_PLUS"
+        def_slots, def_twap_u, def_lock_frac, impact_cap = 4, 2500.0, 0.35, 0.72
+
+    mat = _load_omni_scenario_matrix()
+    tier_cfg = (mat.get("capital_tiers") or {}).get(cap_tier) or {}
+    reg_cfg = (mat.get("scenario_regimes") or {}).get(regime) or {}
+
+    return {
+        "cap_tier": cap_tier,  # type: ignore[dict-item]
+        "regime": regime,      # type: ignore[dict-item]
+        "max_slots": int(tier_cfg.get("max_slots", def_slots)),
+        "twap_slice_usd": float(tier_cfg.get("twap_slice_usd", def_twap_u)),
+        "tp1_lock_frac": float(tier_cfg.get("tp1_lock_frac", def_lock_frac)),
+        "max_spot_cap_mult": float(tier_cfg.get("max_spot_cap_mult", impact_cap)),
+        "tier1_liquid_only": 1.0 if cap_tier in ("T4_LARGE_180K_800K", "T5_WHALE_800K_PLUS") else 0.0,
+        "edge_floor_delta": float(reg_cfg.get("edge_floor_delta", 0.025 if regime in ("R3_CHOPPY_GRINDER", "R4_WHIPSAW_STOPHUNT", "R8_WEEKEND_ILLIQUID") else 0.0)),
+        "offset_mult": float(reg_cfg.get("offset_mult", 1.22 if regime in ("R4_WHIPSAW_STOPHUNT", "R7_MACRO_DEPEG_SHOCK", "R8_WEEKEND_ILLIQUID") else 1.0)),
+        "tp_mult": float(reg_cfg.get("tp_mult", 1.12 if regime in ("R1_PARABOLIC_BULL", "R2_WATERFALL_BEAR") else (0.88 if regime == "R3_CHOPPY_GRINDER" else 1.0))),
+        "sl_mult": float(reg_cfg.get("sl_mult", 1.08 if regime == "R4_WHIPSAW_STOPHUNT" else 1.0)),
+        "prefer_gold_hedge": 1.0 if regime == "R7_MACRO_DEPEG_SHOCK" else 0.0,
+    }
 
 
 def _get_cached_hf_brain():
