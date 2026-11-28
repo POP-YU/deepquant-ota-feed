@@ -1,7 +1,7 @@
 {
-  "version": "10.0.12",
-  "brain_generation": 12,
-  "published_at_utc": "2026-11-28T20:29:37Z",
+  "version": "11.3.1",
+  "brain_generation": 1,
+  "published_at_utc": "2026-11-28T21:28:33Z",
   "files": {
     "models/quant_alpha_edge.npz": {
       "sha256": "f1e36870d15d995ce68acba0f160fad49ddb5f4db7953a66956db04351893ff0",
@@ -10,6 +10,10 @@
     "models/quant_hf15m_edge.npz": {
       "sha256": "0f55ce33303d1b98032c941f7681460d85d7fc950a5166cc790277f25e2e9b32",
       "size": 114443
+    },
+    "models/quant_exit_rl_edge.npz": {
+      "sha256": "6af0b998c44c48ab4c26e472d92a7ec8150d15c40fa90b773acebcdb1339e40f",
+      "size": 76683
     },
     "models/policy_brain_edge.npz": {
       "sha256": "3a640fac1428a6298b0b39dd4ffe5e3a1443573772c4248190b5548206e12c29",
@@ -23,6 +27,10 @@
       "sha256": "ef3456ed26cae80e4401d406d34c6462e4923c1b037ead51ec27d3c58300dcd7",
       "size": 2982
     },
+    "models/cross_macro_shield.json": {
+      "sha256": "73e6b76df007045a5f1bd9a333da51fab95a21920effea4414e0cb252abea8d5",
+      "size": 338
+    },
     "intel_vault/quant_strategy_signals.json": {
       "sha256": "1c546fea29cc6dd52b1890399714212134a789e0920e4b58b391ae01a27c7e16",
       "size": 1842
@@ -32,16 +40,16 @@
       "size": 350190
     },
     "deepquant_self_evolver.py": {
-      "sha256": "54c0f5999329a4f0f43458dba2f20b1fb29b26025761d844b5045aaaa1b05888",
-      "size": 21943
+      "sha256": "1f8f65cc646a1ee7618a3815952e91212a87879e761f33cac3d888105aa7b6bf",
+      "size": 22335
     },
     "institutional_v6_engine.py": {
-      "sha256": "2b93dc8d347584b6774bc7e04d1b880d6c254b551dc0c41846c4f62e14681c8a",
-      "size": 30184
+      "sha256": "01f0ddcc82ffe09fe8ae553fbde24bb11c0ca9a67cb9d8f1b3c01a1828061945",
+      "size": 31627
     },
     "r15_pure_stdlib_trader.py": {
-      "sha256": "163df2f2181c2c23f43c5857e76ed4a0b7de1ff552ee1dd52a9809e3f2a72031",
-      "size": 96861
+      "sha256": "e994690d5332b52b577437c287bca8a1c4e8bcd5cba78d356015ba195ee360b4",
+      "size": 100911
     },
     "deepquant_studio_app.py": {
       "sha256": "ee6521e12e56b287a1757093a433d01b0aa76831f0c91f99345606e7b7330afa",

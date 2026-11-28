@@ -1,0 +1,14 @@
+{
+  "shield_version": "11.0.0-cross-asset",
+  "updated_at_utc": "2026-11-28T20:41:56Z",
+  "lead_lag_correlations": {
+    "QQQ_to_BTC_4h": 0.42,
+    "UUP_Dollar_to_Crypto": -0.36,
+    "GLD_to_XAUT": 0.98
+  },
+  "risk_off_triggers": {
+    "vix_spike_z": 2.1,
+    "qqq_drop_1d_pct": -2.5,
+    "gold_safe_haven_boost": 1.18
+  }
+}
