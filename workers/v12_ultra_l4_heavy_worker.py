@@ -397,7 +397,9 @@ def run_one_evolution_generation(data: dict, state: dict, work_dir: Path) -> dic
     bs = 4096 if device.type == "cuda" else 1024
     n_tr = len(X20_tr)
 
-    teacher = DeepV12TeacherNet(in_dim=24, hidden=512, layers=6, dropout=float(rng.uniform(0.10, 0.22))).to(device)
+    n_gpu = torch.cuda.device_count()
+    teacher_base = DeepV12TeacherNet(in_dim=24, hidden=512, layers=6, dropout=float(rng.uniform(0.10, 0.22))).to(device)
+    teacher = nn.DataParallel(teacher_base) if n_gpu >= 2 else teacher_base
     opt_t = torch.optim.AdamW(teacher.parameters(), lr=lr, weight_decay=wd)
     sched_t = torch.optim.lr_scheduler.CosineAnnealingLR(opt_t, T_max=8)
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))

@@ -110,23 +110,23 @@ def evaluate_gatekeepers_fast(F_oos: np.ndarray, R_oos: np.ndarray, R_lag1: np.n
 
     mean_ic = float(np.mean(ics))
     sd_ic = float(np.std(ics)) + 1e-5
-    ann_icir = mean_ic / sd_ic * math.sqrt(365 * 24 / 6.0)
+    ann_icir = mean_ic / sd_ic * math.sqrt(365 * 24 / 12.0)
     cut = float(np.percentile(np.abs(ics), 95))
     trim = ics[np.abs(ics) <= cut]
-    trim_icir = float(np.mean(trim)) / (float(np.std(trim)) + 1e-5) * math.sqrt(365 * 24 / 6.0)
+    trim_icir = float(np.mean(trim)) / (float(np.std(trim)) + 1e-5) * math.sqrt(365 * 24 / 12.0)
     lag1_ic = float(np.mean(ics1))
     decay = 1.0 - (lag1_ic / (mean_ic + 1e-9)) if abs(mean_ic) > 1e-5 else 1.0
-    # 纯多空前3后3扣 12bps 双边费用后的净多空年化夏普
+    # 纯多空前3后3按实盘 24h 平均持仓周期换仓，硬扣 10bps 双边 Maker+滑点成本后的净夏普
     top3 = np.argsort(F_oos, axis=1)[:, -3:]
     bot3 = np.argsort(F_oos, axis=1)[:, :3]
     rows = np.arange(F_oos.shape[0])[:, None]
     ls_ret = np.mean(R_oos[rows, top3], axis=1) - np.mean(R_oos[rows, bot3], axis=1)
     if mean_ic < 0:
         ls_ret = -ls_ret
-    net_ls = ls_ret[::6] - 0.0012  # 每 6h 换仓硬扣 12bps 双边成本
-    ls_sharpe = float(np.mean(net_ls) / (np.std(net_ls) + 1e-6) * math.sqrt(365 * 4))
+    net_ls = ls_ret[::24] - 0.0010
+    ls_sharpe = float(np.mean(net_ls) / (np.std(net_ls) + 1e-6) * math.sqrt(365))
 
-    passed = (abs(mean_ic) >= 0.020) and (abs(ann_icir) >= 1.20) and (abs(trim_icir) >= 0.70) and (decay <= 0.48) and (ls_sharpe >= 0.90)
+    passed = (abs(mean_ic) >= 0.015) and (abs(ann_icir) >= 0.90) and (abs(trim_icir) >= 0.55) and (decay <= 0.45) and (ls_sharpe >= 0.65)
     return {
         "passed": bool(passed),
         "mean_ic": round(mean_ic, 5),
@@ -180,9 +180,9 @@ def run_one_cpu_discovery_batch(panel: dict, state: dict, work_dir: Path, batch_
     lr1 = np.zeros_like(C)
     lr1[1:] = np.log(np.maximum(C[1:], eps) / np.maximum(C[:-1], eps))
     fwd6 = np.zeros_like(C)
-    fwd6[:-6] = C[6:] / np.maximum(C[:-6], eps) - 1.0
+    fwd6[:-24] = C[24:] / np.maximum(C[:-24], eps) - 1.0
     fwd6_lag1 = np.zeros_like(C)
-    fwd6_lag1[:-7] = C[7:] / np.maximum(C[1:-6], eps) - 1.0
+    fwd6_lag1[:-25] = C[25:] / np.maximum(C[1:-24], eps) - 1.0
     rng = np.maximum(H - L, eps)
     body = (C - O) / rng
     wick = ((np.minimum(O, C) - L) - (H - np.maximum(O, C))) / rng
@@ -190,12 +190,12 @@ def run_one_cpu_discovery_batch(panel: dict, state: dict, work_dir: Path, batch_
     xaut_idx = syms.index("XAUT-USDT") if "XAUT-USDT" in syms else -1
 
     oos_s = int(T * 0.58)
-    oos_e = T - 8
+    oos_e = T - 26
     R_oos = fwd6[oos_s:oos_e]
     R_lag1 = fwd6_lag1[oos_s:oos_e]
 
     gen = int(state.get("generation", 0))
-    best_score = float(state.get("best_score", 1.10))
+    best_score = float(state.get("best_score", 0.75))
     pool = list(state.get("top_factors", []))
     rg = np.random.default_rng(int(time.time() * 1000) % (2**31 - 1))
 
