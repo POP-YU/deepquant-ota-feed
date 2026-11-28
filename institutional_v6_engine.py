@@ -31,22 +31,6 @@ OMNI_MATRIX_FILE = MODEL_DIR / "omni_scenario_matrix.json"
 _CAL_CACHE: Dict[str, object] = {"mtime": -1.0, "data": {}}
 _OMNI_CACHE: Dict[str, object] = {"mtime": -1.0, "data": {}}
 _HF_BRAIN_CACHE: Dict[str, object] = {"mtime": -1.0, "brain": None}
-_ANTIBOT_BRAIN_CACHE: Dict[str, object] = {"mtime": -1.0, "brain": None}
-
-
-def _get_cached_antibot_brain():
-    ab_npz = MODEL_DIR / "quant_antibot_squeeze_edge.npz"
-    if not ab_npz.is_file():
-        return None
-    try:
-        mt = ab_npz.stat().st_mtime
-        if mt != _ANTIBOT_BRAIN_CACHE["mtime"] or _ANTIBOT_BRAIN_CACHE["brain"] is None:
-            import r15_pure_stdlib_trader as _tr
-            _ANTIBOT_BRAIN_CACHE["brain"] = _tr.StdlibAlphaBrainV2(ab_npz)
-            _ANTIBOT_BRAIN_CACHE["mtime"] = mt
-        return _ANTIBOT_BRAIN_CACHE["brain"]
-    except Exception:
-        return None
 
 # 八大市场环境与黑天鹅情景标准枚举
 SCENARIO_REGIMES = (
@@ -130,20 +114,6 @@ def get_capital_and_regime_profile(cur_eq_rmb: float, regime: str) -> Dict[str, 
     tier_cfg = (mat.get("capital_tiers") or {}).get(cap_tier) or {}
     reg_cfg = (mat.get("scenario_regimes") or {}).get(regime) or {}
 
-    raw_off = float(reg_cfg.get("offset_mult", 1.22 if regime in ("R4_WHIPSAW_STOPHUNT", "R7_MACRO_DEPEG_SHOCK", "R8_WEEKEND_ILLIQUID") else 1.0))
-    raw_tp = float(reg_cfg.get("tp_mult", 1.12 if regime in ("R1_PARABOLIC_BULL", "R2_WATERFALL_BEAR") else (0.88 if regime == "R3_CHOPPY_GRINDER" else 1.0)))
-    raw_sl = float(reg_cfg.get("sl_mult", 1.08 if regime == "R4_WHIPSAW_STOPHUNT" else 1.0))
-
-    # 资金体量差异化安全限幅：结合实盘与 3,600h 残酷盲测，保留优质深挂单过滤假突破红利，同时防止极端边界漂移
-    is_large_cap = cap_tier in ("T4_LARGE_180K_800K", "T5_WHALE_800K_PLUS")
-    is_defensive_reg = regime in ("R4_WHIPSAW_STOPHUNT", "R7_MACRO_DEPEG_SHOCK", "R8_WEEKEND_ILLIQUID")
-    off_hi = 1.25 if is_large_cap else (1.24 if is_defensive_reg else 1.20)
-    off_lo = 0.96 if is_large_cap else 0.94
-    tp_hi = 1.22 if is_large_cap else 1.18
-    tp_lo = 0.94 if is_large_cap else 0.92
-    sl_hi = 1.14 if is_large_cap else 1.12
-    sl_lo = 0.88 if regime == "R7_MACRO_DEPEG_SHOCK" else 0.94
-
     return {
         "cap_tier": cap_tier,  # type: ignore[dict-item]
         "regime": regime,      # type: ignore[dict-item]
@@ -151,11 +121,11 @@ def get_capital_and_regime_profile(cur_eq_rmb: float, regime: str) -> Dict[str, 
         "twap_slice_usd": float(tier_cfg.get("twap_slice_usd", def_twap_u)),
         "tp1_lock_frac": float(tier_cfg.get("tp1_lock_frac", def_lock_frac)),
         "max_spot_cap_mult": float(tier_cfg.get("max_spot_cap_mult", impact_cap)),
-        "tier1_liquid_only": 1.0 if is_large_cap else 0.0,
-        "edge_floor_delta": max(-0.010, min(0.040, float(reg_cfg.get("edge_floor_delta", 0.025 if regime in ("R3_CHOPPY_GRINDER", "R4_WHIPSAW_STOPHUNT", "R8_WEEKEND_ILLIQUID") else 0.0)))),
-        "offset_mult": round(max(off_lo, min(off_hi, raw_off)), 4),
-        "tp_mult": round(max(tp_lo, min(tp_hi, raw_tp)), 4),
-        "sl_mult": round(max(sl_lo, min(sl_hi, raw_sl)), 4),
+        "tier1_liquid_only": 1.0 if cap_tier in ("T4_LARGE_180K_800K", "T5_WHALE_800K_PLUS") else 0.0,
+        "edge_floor_delta": float(reg_cfg.get("edge_floor_delta", 0.025 if regime in ("R3_CHOPPY_GRINDER", "R4_WHIPSAW_STOPHUNT", "R8_WEEKEND_ILLIQUID") else 0.0)),
+        "offset_mult": float(reg_cfg.get("offset_mult", 1.22 if regime in ("R4_WHIPSAW_STOPHUNT", "R7_MACRO_DEPEG_SHOCK", "R8_WEEKEND_ILLIQUID") else 1.0)),
+        "tp_mult": float(reg_cfg.get("tp_mult", 1.12 if regime in ("R1_PARABOLIC_BULL", "R2_WATERFALL_BEAR") else (0.88 if regime == "R3_CHOPPY_GRINDER" else 1.0))),
+        "sl_mult": float(reg_cfg.get("sl_mult", 1.08 if regime == "R4_WHIPSAW_STOPHUNT" else 1.0)),
         "prefer_gold_hedge": 1.0 if regime == "R7_MACRO_DEPEG_SHOCK" else 0.0,
     }
 
@@ -647,18 +617,6 @@ def generate_v6_institutional_signals(
                     sb_h = float(mg.get("safety_boost_hf", 0.45))
                     ch_pen = float(mg.get("chase_penalty", 0.30))
                     safety_boost = (c_m_ctr - crash_p) * sb_m + (c_h_ctr - hf_cp) * sb_h - max(0.0, align_s) * ch_pen
-                    # 叠加第 7 核：反通用 AI 量化机器人扎堆止损猎杀核 (`quant_antibot_squeeze_edge.npz`)
-                    ab_b = _get_cached_antibot_brain()
-                    if ab_b is not None:
-                        ab_out = ab_b.predict(feat)
-                        if ab_out is not None:
-                            _, ab_dir, ab_wp, ab_trap = ab_out
-                            if ab_trap >= 0.42:
-                                s_copy["side"], s_copy["edge"], s_copy["label"] = "FLAT", -0.05, f"🦈反机器人核识破诱多/诱空假突破(陷阱{ab_trap*100:.0f}%)"
-                                out_signals.append(s_copy)
-                                continue
-                            if sgn * ab_dir > 0.02:
-                                safety_boost += min(0.045, abs(ab_dir) * 0.35)
                     s_copy["edge"] = round(max(0.2405, float(s_copy["edge"]) + safety_boost), 4)
 
         out_signals.append(s_copy)

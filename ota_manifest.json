@@ -1,59 +1,47 @@
 {
-  "version": "11.2.20",
-  "brain_generation": 20,
-  "published_at_utc": "2026-11-28T23:06:15Z",
+  "version": "9.0.12",
+  "brain_generation": 12,
+  "published_at_utc": "2026-11-28T23:46:37Z",
   "files": {
     "models/quant_alpha_edge.npz": {
       "sha256": "f1e36870d15d995ce68acba0f160fad49ddb5f4db7953a66956db04351893ff0",
       "size": 159697
     },
     "models/quant_hf15m_edge.npz": {
-      "sha256": "f5b37be53563b22c082352cb74e3af131f7cb6716997f4425a7962eb62367925",
-      "size": 114361
-    },
-    "models/quant_exit_rl_edge.npz": {
-      "sha256": "9fd5257388ff8a5f1d39ea1649cb4cba189f0538b2a8cbd5a9c5316c00db3fab",
-      "size": 76643
-    },
-    "models/quant_antibot_squeeze_edge.npz": {
-      "sha256": "3002fc97259cd7ed963bf6eb2176111a07eea09dd6769ad7abf176a76b698dff",
-      "size": 114477
+      "sha256": "0f55ce33303d1b98032c941f7681460d85d7fc950a5166cc790277f25e2e9b32",
+      "size": 114443
     },
     "models/policy_brain_edge.npz": {
       "sha256": "3a640fac1428a6298b0b39dd4ffe5e3a1443573772c4248190b5548206e12c29",
       "size": 2418123
     },
     "models/colab_calibrated_params.json": {
-      "sha256": "91f8e6137ab343fcdf03fb1b6f6e7fc0b22a97ed4a7695ad4442812d3637b2eb",
-      "size": 606
+      "sha256": "e132368100aaaad65c4bcbf92b5f28757c5656f6399a1ec92ef554b2a8226059",
+      "size": 579
     },
     "models/omni_scenario_matrix.json": {
-      "sha256": "3883bc79a21687381668446bcaf731992067b128ff574813a52a334b73a73516",
-      "size": 2984
-    },
-    "models/cross_macro_shield.json": {
-      "sha256": "73e6b76df007045a5f1bd9a333da51fab95a21920effea4414e0cb252abea8d5",
-      "size": 338
+      "sha256": "ef3456ed26cae80e4401d406d34c6462e4923c1b037ead51ec27d3c58300dcd7",
+      "size": 2982
     },
     "intel_vault/quant_strategy_signals.json": {
-      "sha256": "1c546fea29cc6dd52b1890399714212134a789e0920e4b58b391ae01a27c7e16",
+      "sha256": "f03282957012a50f71879eb98f47b98463b1ae5081e1ca9c517c782cba5e4711",
       "size": 1842
     },
     "intel_vault/omni_harvest_latest.json": {
-      "sha256": "cccf4f3576ece49edb23d4c650d76d0cb91c4697928e2c04981c9626b23cdafd",
-      "size": 350190
+      "sha256": "c3cc5830633da473cb7108c63cff3e894e5c81d1800daf09ade46bbf02d39119",
+      "size": 468190
     },
     "deepquant_self_evolver.py": {
-      "sha256": "1f8f65cc646a1ee7618a3815952e91212a87879e761f33cac3d888105aa7b6bf",
-      "size": 22335
+      "sha256": "54c0f5999329a4f0f43458dba2f20b1fb29b26025761d844b5045aaaa1b05888",
+      "size": 21943
     },
     "institutional_v6_engine.py": {
-      "sha256": "6ec2507983b8c251eb9895e8038620b32debf4a13248fdda099cccfd97b0fb29",
-      "size": 32424
+      "sha256": "2b93dc8d347584b6774bc7e04d1b880d6c254b551dc0c41846c4f62e14681c8a",
+      "size": 30184
     },
     "r15_pure_stdlib_trader.py": {
-      "sha256": "eac958888fc36acb938b5b7cd5ed97efa69cb5a44e7356fa99ac2e5045aec292",
-      "size": 103454
+      "sha256": "163df2f2181c2c23f43c5857e76ed4a0b7de1ff552ee1dd52a9809e3f2a72031",
+      "size": 96861
     },
     "deepquant_studio_app.py": {
       "sha256": "ee6521e12e56b287a1757093a433d01b0aa76831f0c91f99345606e7b7330afa",
