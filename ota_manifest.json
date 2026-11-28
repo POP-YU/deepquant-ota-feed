@@ -1,7 +1,7 @@
 {
-  "version": "11.3.86",
-  "brain_generation": 86,
-  "published_at_utc": "2026-11-28T21:44:53Z",
+  "version": "11.5.47",
+  "brain_generation": 47,
+  "published_at_utc": "2026-11-28T21:45:03Z",
   "files": {
     "models/quant_alpha_edge.npz": {
       "sha256": "f1e36870d15d995ce68acba0f160fad49ddb5f4db7953a66956db04351893ff0",
@@ -28,8 +28,8 @@
       "size": 606
     },
     "models/omni_scenario_matrix.json": {
-      "sha256": "05efad372c0c45abd10d0b6255669f559270d3d225855582d6045ea528f76532",
-      "size": 2984
+      "sha256": "af64a1628582219a4b17a54ecff1060e78a55c7ce90c26c1ca880874039fda66",
+      "size": 2985
     },
     "models/cross_macro_shield.json": {
       "sha256": "73e6b76df007045a5f1bd9a333da51fab95a21920effea4414e0cb252abea8d5",
