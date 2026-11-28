@@ -1084,8 +1084,46 @@ def log_trade(row: Dict) -> None:
         w.writerow(row)
 
 
+def _autonomous_bootstrap_and_ota() -> None:
+    """手机独立自举与联网全自动 OTA 热更新钩子（彻底脱离外部电脑与 AI 软件，联网即自动升级大脑与代码！）"""
+    if os.environ.get("DEEPQUANT_NODE_ROLE") == "cloud_standby":
+        return
+    import shutil as _sh
+    import subprocess as _sp
+    sd = Path("/sdcard/deepquant")
+    studio_changed = False
+    if sd.is_dir():
+        for rel in ("deepquant_self_evolver.py", "deepquant_studio_app.py", "models/quant_alpha_edge.npz"):
+            src, dst = sd / rel, ROOT / rel
+            if src.is_file() and (not dst.is_file() or src.stat().st_mtime > dst.stat().st_mtime + 1.0):
+                try:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    _sh.copy2(src, dst)
+                    if rel == "deepquant_studio_app.py":
+                        studio_changed = True
+                except Exception:
+                    pass
+    try:
+        import deepquant_self_evolver as _ev
+        _ev.run_ota_sync(force=False, min_interval_sec=1200.0)
+        if _ev.UI_RESTART_FLAG.is_file() or studio_changed:
+            _ev.UI_RESTART_FLAG.unlink(missing_ok=True)
+            if os.name != "nt":
+                _sp.run(["pkill", "-f", "deepquant_studio_app.py"], stderr=_sp.DEVNULL, stdout=_sp.DEVNULL)
+                time.sleep(0.5)
+                _sp.Popen(
+                    ["python", "-u", str(ROOT / "deepquant_studio_app.py"), "--port", "8899"],
+                    cwd=str(ROOT),
+                    stdout=open(ROOT / "studio.log", "a"),
+                    stderr=_sp.STDOUT,
+                )
+    except Exception:
+        pass
+
+
 def run_v5_cycle(initial_capital: float) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
+    _autonomous_bootstrap_and_ota()
     a_brain = StdlibAlphaBrainV2(MODEL_DIR / "quant_alpha_edge.npz")
     okx = OKXv5ChameleonClient(OKX_CFG_FILE)
     now_ts = time.time()
