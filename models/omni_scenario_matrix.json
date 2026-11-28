@@ -1,6 +1,6 @@
 {
   "matrix_version": "10.0.0-infinite-gpu-evolved",
-  "updated_at_utc": "2026-11-28T21:44:35Z",
+  "updated_at_utc": "2026-11-28T22:00:49Z",
   "capital_tiers": {
     "T1_MICRO_500_2K": {
       "reference_rmb": 1000.0,
@@ -56,15 +56,15 @@
     "R3_CHOPPY_GRINDER": {
       "offset_mult": 1.45,
       "tp_mult": 1.325,
-      "sl_mult": 1.143,
+      "sl_mult": 1.121,
       "edge_floor_delta": 0.045,
       "samples_evaluated": 2000
     },
     "R4_WHIPSAW_STOPHUNT": {
       "offset_mult": 1.45,
       "tp_mult": 1.325,
-      "sl_mult": 1.147,
-      "edge_floor_delta": 0.0437,
+      "sl_mult": 1.143,
+      "edge_floor_delta": 0.045,
       "samples_evaluated": 2000
     },
     "R5_FUNDING_EUPHORIA": {
@@ -78,12 +78,12 @@
       "offset_mult": 1.45,
       "tp_mult": 1.35,
       "sl_mult": 1.208,
-      "edge_floor_delta": -0.005,
+      "edge_floor_delta": -0.0049,
       "samples_evaluated": 12277
     },
     "R7_MACRO_DEPEG_SHOCK": {
       "offset_mult": 1.45,
-      "tp_mult": 1.305,
+      "tp_mult": 1.306,
       "sl_mult": 0.894,
       "edge_floor_delta": -0.005,
       "samples_evaluated": 319
@@ -91,7 +91,7 @@
     "R8_WEEKEND_ILLIQUID": {
       "offset_mult": 1.45,
       "tp_mult": 1.325,
-      "sl_mult": 1.143,
+      "sl_mult": 1.147,
       "edge_floor_delta": 0.045,
       "samples_evaluated": 2000
     }
