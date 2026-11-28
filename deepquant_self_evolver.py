@@ -188,6 +188,21 @@ class OnlineSelfLearner:
             # 扣除真实双边 Maker/Taker + 滑点摩擦 6 bps，检验该信号是否真正具备净正期望！
             net_ret = gross_ret - 0.0006
 
+            # V8.0 手机本地毫秒级解析反向传播实时微调：无需等待云端离线蒸馏，盘中立即更新神经网络输出头！
+            obs_feat = obs.get("feat20")
+            if isinstance(obs_feat, list) and len(obs_feat) == 20:
+                try:
+                    import r15_pure_stdlib_trader as _tr
+                    npz_f = MODEL_DIR / "quant_alpha_edge.npz"
+                    if npz_f.is_file():
+                        _b = _tr.StdlibAlphaBrainV2(npz_f)
+                        signed_dir = net_ret * 28.0 if side == "LONG" else -net_ret * 28.0
+                        y_w = 1.0 if net_ret > 0.002 else 0.0
+                        y_t = 1.0 if net_ret < -0.012 else 0.0
+                        _b.online_backprop_step(obs_feat, math.tanh(signed_dir), y_w, y_t, lr=0.0025, base_size=npz_f.stat().st_size)
+                except Exception:
+                    pass
+
             self.mem["total_evaluated_predictions"] = int(self.mem.get("total_evaluated_predictions", 0)) + 1
             if net_ret > 0:
                 self.mem["correct_after_fee_predictions"] = int(self.mem.get("correct_after_fee_predictions", 0)) + 1
@@ -244,6 +259,7 @@ class OnlineSelfLearner:
                     "pod": pod,
                     "px": round(mid_p, 6),
                     "edge": sig["edge"],
+                    "feat20": [round(float(v), 5) for v in (sig.get("feat") or [])[:20]],
                 })
                 existing_syms_pending.add(sym)
 

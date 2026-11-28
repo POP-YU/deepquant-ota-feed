@@ -404,6 +404,54 @@ def generate_v6_institutional_signals(
                     "sl_pct": max(0.0115, min(0.0160, 1.32 * atr_p)),
                 })
 
+        # 5. 【V8.0 新增：15m 盘中闪电插针捕捉层 (不等1H收盘，实时拦截盘中15分钟级爆仓急针！)】
+        m15 = mkts[sym].get("m15")
+        if s_copy["side"] == "FLAT" and sym != "XAUT-USDT" and isinstance(m15, dict) and len(m15.get("c", [])) >= 61:
+            try:
+                import r15_pure_stdlib_trader as _tr
+                f15, atr15 = _tr.compute_20d_feat(m15, 1.0)
+                bb15, rsi15, wick15 = f15[7], f15[5], f15[14]
+                c15, o15 = m15["c"][-1], m15["o"][-1]
+                # 15m 水上强牛急杀插针闪电接多
+                if btc_macro_slope >= 0.012 and macro_slope >= 0.015 and px_ma240 >= 0.010 and az >= 0.45:
+                    if bb15 <= -1.18 and rsi15 <= -0.45 and wick15 >= 0.22 and c15 > o15:
+                        s_copy.update({
+                            "side": "LONG",
+                            "edge": round(0.27 + 0.08 * az + 0.08 * wick15, 4),
+                            "pod": "FLASH_15M_BULL_SNIPE",
+                            "label": f"⚡15m盘中闪电急针抄底龙头(α={az:+.2f})",
+                            "entry_offset_pct": max(0.0016, min(0.0042, 0.32 * atr15)),
+                            "tp1_pct": max(0.0155, 2.30 * atr15),
+                            "sl_pct": max(0.0105, min(0.0145, 1.45 * atr15)),
+                        })
+                # 15m 水下熊市脉冲假突破闪电做空
+                elif btc_macro_slope <= -0.010 and macro_slope <= -0.012 and px_ma240 <= -0.008 and az <= -0.45:
+                    if bb15 >= 1.18 and rsi15 >= 0.45 and wick15 <= -0.22 and c15 < o15:
+                        s_copy.update({
+                            "side": "SHORT",
+                            "edge": round(0.28 + 0.08 * abs(az) + 0.08 * abs(wick15), 4),
+                            "pod": "FLASH_15M_BEAR_SNIPE",
+                            "label": f"⚡15m盘中闪电诱多针尖空(α={az:+.2f})",
+                            "entry_offset_pct": max(0.0016, min(0.0042, 0.30 * atr15)),
+                            "tp1_pct": max(0.0155, 2.30 * atr15),
+                            "sl_pct": max(0.0105, min(0.0145, 1.45 * atr15)),
+                        })
+            except Exception:
+                pass
+
+        # 6. 【V8.0 Meta-Labeling 反向排雷瞄准镜校验】：启用重训大脑的真实三道槛胜率头 win_p 与尾部穿仓头 crash_p！
+        nn_tup = bs.get("nn_out")
+        if s_copy["side"] != "FLAT" and nn_tup is not None and len(nn_tup) == 4:
+            _, dir_nn, win_p, crash_p = nn_tup
+            # 若 Meta-Brain 判定尾部闪崩穿仓风险极高 (crash_p >= 0.62) 或三道槛胜率极低 (win_p <= 0.34)，一票否决排雷！
+            if crash_p >= 0.62 or win_p <= 0.34:
+                s_copy["side"], s_copy["edge"], s_copy["label"] = "FLAT", -0.05, f"🛡️Meta大脑排雷拦截(胜率{win_p*100:.0f}%/穿仓险{crash_p*100:.0f}%)"
+            else:
+                meta_boost = (win_p - 0.50) * 0.22 - max(0.0, crash_p - 0.25) * 0.18
+                if (s_copy["side"] == "LONG" and dir_nn > 0) or (s_copy["side"] == "SHORT" and dir_nn < 0):
+                    meta_boost += abs(dir_nn) * 0.06
+                s_copy["edge"] = round(float(s_copy["edge"]) + meta_boost, 4)
+
         out_signals.append(s_copy)
 
     out_signals.sort(key=lambda x: x["edge"], reverse=True)

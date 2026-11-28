@@ -152,12 +152,20 @@ class StdlibAlphaBrainV2:
                     self.gw = unpack_floats(arrs["gw"][1], arrs["gw"][2])
                     self.gb = unpack_floats(arrs["gb"][1], arrs["gb"][2])
                     self.ready = True
+                # 叠加手机本地 0 延迟实时反向传播在线微调增量 (不等云端离线蒸馏，盘中实时自适应！)
+                delta_p = STATE_DIR / "online_nn_delta.json"
+                if self.ready and delta_p.is_file():
+                    try:
+                        dl = json.loads(delta_p.read_text("utf-8"))
+                        if dl.get("base_size") == path.stat().st_size and len(dl.get("dw3", [])) == len(self.w3):
+                            self.w3 = [a + b for a, b in zip(self.w3, dl["dw3"])]
+                            self.b3 = [a + b for a, b in zip(self.b3, dl["db3"])]
+                    except Exception:
+                        pass
             except Exception:
                 self.ready = False
 
-    def predict(self, feat20: List[float]) -> Optional[Tuple[float, float, float, float]]:
-        if not self.ready or len(feat20) < 20:
-            return None
+    def _forward_h2_and_logits(self, feat20: List[float]) -> Tuple[List[float], List[float]]:
         D, H = 20, self.hidden
         x = [(feat20[i] - self.mean[i]) / self.std[i] for i in range(D)]
         g_lin = list(self.gb)
@@ -187,7 +195,53 @@ class StdlibAlphaBrainV2:
             base = i * 4
             for k in range(4):
                 out[k] += hi * self.w3[base + k]
-        return math.tanh(out[0]), math.tanh(out[1]), _sigmoid(out[2]), _sigmoid(out[3])
+        return h2, out
+
+    def predict(self, feat20: List[float]) -> Optional[Tuple[float, float, float, float]]:
+        if not self.ready or len(feat20) < 20:
+            return None
+        _, out = self._forward_h2_and_logits(feat20)
+        return math.tanh(max(-15.0, min(15.0, out[0]))), math.tanh(max(-15.0, min(15.0, out[1]))), _sigmoid(out[2]), _sigmoid(out[3])
+
+    def online_backprop_step(self, feat20: List[float], y_dir: float, y_win: float, y_trap: float, lr: float = 0.0025, base_size: int = 0) -> None:
+        """手机端纯标准库毫秒级解析反向传播微调：真实行情走出后立即反向求导更新神经网络头，彻底消灭12h盲区！"""
+        if not self.ready or len(feat20) < 20:
+            return
+        h2, out = self._forward_h2_and_logits(feat20)
+        p1 = math.tanh(max(-15.0, min(15.0, out[1])))
+        p2 = _sigmoid(out[2])
+        p3 = _sigmoid(out[3])
+        d1 = (p1 - max(-1.0, min(1.0, y_dir))) * (1.0 - p1 * p1)
+        d2 = 0.45 * (p2 - y_win)
+        d3 = 0.45 * (p3 - y_trap)
+        grads_out = [0.0, max(-0.5, min(0.5, d1)), max(-0.5, min(0.5, d2)), max(-0.5, min(0.5, d3))]
+
+        delta_p = STATE_DIR / "online_nn_delta.json"
+        dw3 = [0.0] * len(self.w3)
+        db3 = [0.0] * 4
+        if delta_p.is_file():
+            try:
+                dl = json.loads(delta_p.read_text("utf-8"))
+                if dl.get("base_size") == base_size and len(dl.get("dw3", [])) == len(self.w3):
+                    dw3, db3 = dl["dw3"], dl["db3"]
+            except Exception:
+                pass
+
+        H = self.hidden
+        for i in range(H):
+            hi = h2[i]
+            base = i * 4
+            for k in range(1, 4):
+                step = -lr * (hi * grads_out[k] + 0.02 * dw3[base + k])
+                dw3[base + k] = max(-0.35, min(0.35, dw3[base + k] + step))
+                self.w3[base + k] += step
+        for k in range(1, 4):
+            step_b = -lr * (grads_out[k] + 0.02 * db3[k])
+            db3[k] = max(-0.35, min(0.35, db3[k] + step_b))
+            self.b3[k] += step_b
+
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        delta_p.write_text(json.dumps({"base_size": base_size, "dw3": [round(x, 6) for x in dw3], "db3": [round(x, 6) for x in db3]}), "utf-8")
 
 
 # ============================================================================
@@ -642,14 +696,29 @@ def fetch_markets_closed_only() -> Tuple[Dict[str, Dict], Dict]:
                     b1 = float(tk.get("bidPx") or lp * 0.9998)
                     a1 = float(tk.get("askPx") or lp * 1.0002)
                     plumb = fetch_okx_micro_v5(ccy_short, b1, a1, okx_host)
+                    # V8.0 新增：同步拉取 15m 已完结高频K线 (confirm=='1')，捕捉盘中稍纵即逝的闪电插针，不等整点！
+                    m15_pack = None
+                    if sym != "XAUT-USDT":
+                        try:
+                            cj15 = json.loads(http_get(f"{okx_host}/api/v5/market/candles?instId={sym}&bar=15m&limit=72", timeout=3.2).decode("utf-8", "ignore"))
+                            r15 = list(reversed([k for k in cj15.get("data", []) if len(k) > 8 and str(k[8]) == "1"]))
+                            if len(r15) >= 62:
+                                m15_pack = {
+                                    "o": [float(k[1]) for k in r15[-61:]], "h": [float(k[2]) for k in r15[-61:]],
+                                    "l": [float(k[3]) for k in r15[-61:]], "c": [float(k[4]) for k in r15[-61:]],
+                                    "v": [float(k[6]) if len(k) > 6 else float(k[5]) for k in r15[-61:]],
+                                }
+                        except Exception:
+                            pass
                     out[sym] = {
                         "bid1": b1, "ask1": a1, "lot_rmb": min_rmb,
                         "o": [float(k[1]) for k in rows], "h": [float(k[2]) for k in rows],
                         "l": [float(k[3]) for k in rows], "c": [float(k[4]) for k in rows],
                         "v": [float(k[6]) if len(k) > 6 else float(k[5]) for k in rows],
+                        "m15": m15_pack,
                         "plumb": plumb,
                     }
-                time.sleep(0.045)
+                time.sleep(0.025)
             except Exception:
                 pass
     return out, macro_guard
@@ -1193,13 +1262,14 @@ def run_v5_cycle(initial_capital: float) -> None:
         state["cash_rmb"] = round(avail_u * USD_CNY_RATE, 2)
         state["earn_subscribed_rmb"] = round(earn_u * USD_CNY_RATE, 2)
 
-    # 计算包含双向 (LONG/SHORT) 浮动盈亏的实时总净值
+    # 计算包含双向 (LONG/SHORT) 浮动盈亏的实时总净值 (修复 V7 凸性乘数名义敞口 notional_rmb 精确核算！)
     eq = float(state["cash_rmb"]) + float(state.get("earn_subscribed_rmb", 0.0))
     for s, pos in state["positions"].items():
         cur_p = (mkts[s]["bid1"] if pos["side"] == "LONG" else mkts[s]["ask1"]) if s in mkts else float(pos["entry_price"])
         ep = float(pos["entry_price"])
         pnl_ratio = (cur_p / ep - 1.0) if pos["side"] == "LONG" else (1.0 - cur_p / ep)
-        eq += float(pos["margin_rmb"]) * (1.0 + pnl_ratio)
+        notional_v = float(pos.get("notional_rmb", pos["margin_rmb"]))
+        eq += float(pos["margin_rmb"]) + notional_v * pnl_ratio
     state["last_total_eq_rmb"] = round(eq, 2)
 
     if state.get("day_key") != today_key:
@@ -1296,7 +1366,8 @@ def run_v5_cycle(initial_capital: float) -> None:
             okx.cancel_server_sl(sym, side, str(pos.get("sl_algo_id", "")))
             _, exec_px = okx.close_position_live(sym, side, float(pos["units"]), bid1, ask1, urgent=True)
             real_pnl = (exec_px / ep - 1.0) if side == "LONG" else (1.0 - exec_px / ep)
-            net_rmb = round(float(pos["margin_rmb"]) * (1.0 + real_pnl - 0.0006), 2)
+            notional_v = float(pos.get("notional_rmb", pos["margin_rmb"]))
+            net_rmb = round(float(pos["margin_rmb"]) + notional_v * (real_pnl - 0.0006), 2)
             diff = round(float(pos.get("realized_part_rmb", 0.0)) + net_rmb - float(pos["orig_cost_rmb"]), 2)
             state["cash_rmb"] = round(float(state["cash_rmb"]) + net_rmb, 2)
             state["realized_pnl_rmb"] = round(float(state.get("realized_pnl_rmb", 0.0)) + diff, 2)
