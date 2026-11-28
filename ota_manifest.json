@@ -1,7 +1,7 @@
 {
-  "version": "6.0.0",
+  "version": "7.0.0",
   "brain_generation": 3,
-  "published_at_utc": "2026-11-28T16:36:16Z",
+  "published_at_utc": "2026-11-28T17:51:53Z",
   "files": {
     "models/quant_alpha_edge.npz": {
       "sha256": "a89c41021b04dc71a498ee430590c797aca0a3cd7455c962c7ab754cc2614b29",
@@ -20,12 +20,12 @@
       "size": 20597
     },
     "institutional_v6_engine.py": {
-      "sha256": "034851c39f84b17d10320a651a135d6da7fbd21abd9c85ce63ffc5beb0b86cdc",
-      "size": 16908
+      "sha256": "181a9f5f664e1a339284d0c478a59103f6e0a1b96705f1306b62402f58dc0f03",
+      "size": 18815
     },
     "r15_pure_stdlib_trader.py": {
-      "sha256": "aab73878ced376a86c4a58e88c105d34487b533b450054e24c6dc1ed3e130206",
-      "size": 87687
+      "sha256": "363882ac60aacc9fd6c9c9f4ba32e3ec33af9cf5de32038121b2aa139beb2178",
+      "size": 88927
     },
     "deepquant_studio_app.py": {
       "sha256": "ee6521e12e56b287a1757093a433d01b0aa76831f0c91f99345606e7b7330afa",

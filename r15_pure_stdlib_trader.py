@@ -523,6 +523,9 @@ UNIVERSE = [
     ("BNB-USDT", "BNB", "CRYPTO", "BNB", 38.0, 0.0005),
     ("XRP-USDT", "XRP", "CRYPTO", "XRP", 38.0, 0.0005),
     ("DOGE-USDT", "DOGE", "CRYPTO", "DOGE", 38.0, 0.0005),
+    ("SUI-USDT", "SUI", "CRYPTO", "SUI", 38.0, 0.0005),
+    ("LINK-USDT", "LINK", "CRYPTO", "LINK", 38.0, 0.0005),
+    ("AVAX-USDT", "AVAX", "CRYPTO", "AVAX", 38.0, 0.0005),
     ("XAUT-USDT", "链上真黄金", "GOLD", "XAUT", 38.0, 0.00064),
 ]
 ASSET_META = {u[0]: u for u in UNIVERSE}
@@ -851,16 +854,18 @@ class OKXv5ChameleonClient:
         except Exception:
             return False
 
-    def open_position_maker_twap(self, sym: str, side: str, usdt_amt: float, bid1: float, ask1: float, p_micro: float, entry_offset_pct: float = 0.0020) -> Tuple[bool, str, float, float, float]:
-        """支持大资金 Micro-TWAP 分片被动挂单 + Avellaneda-Stoikov 动态深水偏移 + 自适应 posMode"""
+    def open_position_maker_twap(self, sym: str, side: str, usdt_amt: float, bid1: float, ask1: float, p_micro: float, entry_offset_pct: float = 0.0020, notional_mult: float = 1.0) -> Tuple[bool, str, float, float, float]:
+        """支持大资金 Micro-TWAP 分片被动挂单 + Avellaneda-Stoikov 动态深水偏移 + CPPI 利润安全垫凸性乘数"""
+        eff_mult = 1.0 if side == "LONG" else max(1.0, min(1.68, float(notional_mult)))
+        target_notional_u = usdt_amt * eff_mult
         if not self.is_exchange_active:
             px = bid1 * (1.0 - entry_offset_pct * 0.35) if side == "LONG" else ask1 * (1.0 + entry_offset_pct * 0.35)
             fee_r = 0.0005 if side == "LONG" else 0.0002
-            return True, f"Maker深水挂单模拟成交({side})", px, (usdt_amt * (1.0 - fee_r)) / px, usdt_amt
+            return True, f"Maker深水挂单模拟成交({side}·{eff_mult:.2f}x)", px, (target_notional_u * (1.0 - fee_r)) / px, usdt_amt
 
         self.load_rules()
-        n_slices = min(4, max(1, int(math.ceil(usdt_amt / 480.0))))
-        slice_usdt = usdt_amt / n_slices
+        n_slices = min(4, max(1, int(math.ceil(target_notional_u / 480.0))))
+        slice_usdt = target_notional_u / n_slices
         tot_filled_units, weighted_px = 0.0, 0.0
         safe_off = max(0.0002, min(0.0035, entry_offset_pct * 0.5))
 
@@ -888,10 +893,11 @@ class OKXv5ChameleonClient:
                 return True, f"Spot Post-Only成交({n_slices}片)", weighted_px / tot_filled_units, real_u, weighted_px
             return False, "被动挂单未触及成交(零磨损撤回)", bid1, 0.0, 0.0
 
-        # SHORT: 1x 逐仓无杠杆永续合约，自动兼容 net_mode 与 long_short_mode！
+        # SHORT: 无浮盈时锁死 1x 零杠杆；赚出丰厚利润安全垫后最高仅开 2x 逐仓承载 1.1~1.65x 利润进攻仓！
         swap_id = f"{sym}-SWAP"
         min_sz, lot_sz, tick_sz, ct_val = self.swap_rules.get(swap_id, (0.01, 0.01, 0.01, 0.01))
-        lev_body: Dict[str, object] = {"instId": swap_id, "lever": "1", "mgnMode": "isolated"}
+        lev_str = "2" if eff_mult > 1.03 else "1"
+        lev_body: Dict[str, object] = {"instId": swap_id, "lever": lev_str, "mgnMode": "isolated"}
         if self.pos_mode == "long_short_mode":
             lev_body["posSide"] = "short"
         try:
@@ -921,7 +927,8 @@ class OKXv5ChameleonClient:
                     weighted_px += coin_u * fpx
                     tot_filled_units += coin_u
         if tot_filled_units > 0:
-            return True, f"1x无杠杆空单Maker成交({n_slices}片)", weighted_px / tot_filled_units, tot_filled_units, weighted_px * 1.0002
+            used_m_u = (weighted_px / eff_mult) * 1.0002
+            return True, f"{eff_mult:.2f}x受保护空单Maker成交({n_slices}片)", weighted_px / tot_filled_units, tot_filled_units, used_m_u
         return False, "空单被动挂单未成交(零磨损撤回)", ask1, 0.0, 0.0
 
     def cancel_all_orders_for_symbol(self, sym: str, pos_side: str) -> None:
@@ -1318,7 +1325,7 @@ def run_v5_cycle(initial_capital: float) -> None:
             state["idle_since_ts"] = now_ts
             continue
 
-        # 1B. 更新最优极值并检查 40% 锁利 + 推 +0.35% 铁血保本让剩余 60% 利润奔跑！
+        # 1B. V7.0 金字塔锁利：先落袋 30% + 推 +0.35% 铁血保本，释放 70% 零风险底仓吃尽主浪！
         if side == "LONG":
             pos["best_price"] = max(float(pos.get("best_price", ep)), bid1)
         else:
@@ -1326,20 +1333,22 @@ def run_v5_cycle(initial_capital: float) -> None:
 
         if (not pos.get("tp1_done", False)) and pnl_pct >= float(pos.get("tp1_pct", 0.015)):
             okx.cancel_server_sl(sym, side, str(pos.get("sl_algo_id", "")))
-            if float(pos["margin_rmb"]) * 0.40 >= 40.0:
-                part_u = round(float(pos["units"]) * 0.40, 6)
+            if float(pos["margin_rmb"]) * 0.30 >= 35.0:
+                part_u = round(float(pos["units"]) * 0.30, 6)
                 _, exec_px = okx.close_position_live(sym, side, part_u, bid1, ask1, urgent=False)
-                part_m = round(float(pos["margin_rmb"]) * 0.40, 2)
-                payout = round(part_m * (1.0 + pnl_pct - 0.0005), 2)
+                part_m = round(float(pos["margin_rmb"]) * 0.30, 2)
+                part_n = round(float(pos.get("notional_rmb", pos["margin_rmb"])) * 0.30, 2)
+                payout = round(part_m + part_n * (pnl_pct - 0.0005), 2)
                 state["cash_rmb"] = round(float(state["cash_rmb"]) + payout, 2)
                 pos["realized_part_rmb"] = round(float(pos.get("realized_part_rmb", 0.0)) + payout, 2)
                 pos["margin_rmb"] = round(float(pos["margin_rmb"]) - part_m, 2)
+                pos["notional_rmb"] = round(float(pos.get("notional_rmb", pos["margin_rmb"])) - part_n, 2)
                 pos["units"] = round(float(pos["units"]) - part_u, 6)
                 pos["tp1_done"] = True
                 be_px = round(ep * 1.0035 if side == "LONG" else ep * 0.9965, 6)
                 pos["sl_price"] = be_px
                 pos["sl_algo_id"] = okx.place_server_sl(sym, side, float(pos["units"]), be_px)
-                actions.append(f"💰 [40%锁利+60%奔跑] [{sym} {side}] 落袋 {payout:.1f}元！余仓已挂服务端保本单@{be_px:.4f}")
+                actions.append(f"💰 [30%锁利+70%保本奔跑] [{sym} {side}] 落袋 {payout:.1f}元！70%余仓已挂保本单@{be_px:.4f}")
             else:
                 _, exec_px = okx.close_position_live(sym, side, float(pos["units"]), bid1, ask1, urgent=False)
                 payout = round(float(pos["margin_rmb"]) * (1.0 + pnl_pct - 0.0005), 2)
@@ -1422,20 +1431,27 @@ def run_v5_cycle(initial_capital: float) -> None:
                 continue
 
             avail_pool = max(0.0, float(state["cash_rmb"]) + float(state.get("earn_subscribed_rmb", 0.0)) - locked_vault)
-            # V6 Ledoit-Wolf 收缩协方差矩阵与目标波动率风险预算分配 (淘汰 1/N 草台平分！)
+            # V7.0 Apex Barbell: CPPI 铁桶本金盾 (无浮盈死锁<=2.65%本金回撤) + 利润安全垫凸性加速器 (赚出浮盈后自动复利冲锋！)
+            notional_mult = 1.0
+            barbell_tag = "⚖️稳健巡航"
             cov_alloc = slot_rmb * (0.85 if side == "SHORT" else 1.0)
             try:
                 import institutional_v6_engine as v6_inst
                 if state["positions"]:
                     ex_syms = list(state["positions"].keys())
                     ex_sides = {p["side"] for p in state["positions"].values()}
-                    if side in ex_sides and "XAUT-USDT" not in (sym, ex_syms[0]) and s_row["edge"] < 0.38:
+                    if side in ex_sides and "XAUT-USDT" not in (sym, ex_syms[0]) and s_row["edge"] < 0.42:
                         continue
-                close_hist = {k_s: m_v["c"][-98:] for k_s, m_v in mkts.items()}
-                legs = [(k_p, v_p["side"], 0.25) for k_p, v_p in state["positions"].items()] + [(sym, side, float(s_row["edge"]))]
-                w_map = v6_inst.compute_ledoit_wolf_risk_weights(close_hist, legs)
-                if sym in w_map:
-                    cov_alloc = tradable_eq * kelly_m * max(0.45, min(0.86, w_map[sym]))
+                cppi_notional, barbell_tag = v6_inst.compute_cppi_barbell_exposure(
+                    eq, cum_dep, locked_vault, float(s_row["sl_pct"]), float(s_row["edge"]), is_spot_long=(side == "LONG")
+                )
+                if state["positions"]:
+                    cppi_notional *= 0.62
+                if side == "LONG":
+                    cov_alloc = cppi_notional
+                else:
+                    cov_alloc = min(cppi_notional, max(cppi_notional * 0.58, min(avail_pool * 0.88, cppi_notional)))
+                    notional_mult = max(1.0, min(1.68, cppi_notional / max(cov_alloc, 1e-6)))
             except Exception:
                 pass
             alloc = round(min(avail_pool * 0.92, cov_alloc), 2)
@@ -1452,13 +1468,14 @@ def run_v5_cycle(initial_capital: float) -> None:
                 continue
 
             ok_o, msg_o, fill_px, fill_u, used_u = okx.open_position_maker_twap(
-                sym, side, alloc / USD_CNY_RATE, s_row["bid1"], s_row["ask1"], s_row["plumb"]["micro_price"], float(s_row.get("entry_offset_pct", 0.002))
+                sym, side, alloc / USD_CNY_RATE, s_row["bid1"], s_row["ask1"], s_row["plumb"]["micro_price"], float(s_row.get("entry_offset_pct", 0.002)), notional_mult=notional_mult
             )
             if not ok_o or used_u <= 0:
                 actions.append(f"🛡️ [{sym}] {msg_o}")
                 continue
 
             used_rmb = round(min(alloc, used_u * USD_CNY_RATE), 2) if okx.is_exchange_active else alloc
+            notional_rmb = round(used_rmb * notional_mult, 2)
             sl_px = round(fill_px * (1.0 - s_row["sl_pct"]) if side == "LONG" else fill_px * (1.0 + s_row["sl_pct"]), 6)
             algo_id = okx.place_server_sl(sym, side, fill_u, sl_px)
             # 【三单原子生死栓 ATOMIC_3_ORDER_GUARD】：实盘若连续 2 次未挂上服务端止损单，立即市价平仓回滚，绝不 1 秒裸奔！
@@ -1469,9 +1486,9 @@ def run_v5_cycle(initial_capital: float) -> None:
 
             state["cash_rmb"] = round(float(state["cash_rmb"]) - used_rmb, 2)
             state["positions"][sym] = {
-                "side": side, "pod": s_row["pod"], "label": s_row["label"],
+                "side": side, "pod": s_row["pod"], "label": f"{s_row['label']} | {barbell_tag}",
                 "units": round(fill_u, 6), "entry_price": round(fill_px, 6), "best_price": round(fill_px, 6),
-                "margin_rmb": used_rmb, "orig_cost_rmb": used_rmb, "tp1_pct": s_row["tp1_pct"],
+                "margin_rmb": used_rmb, "notional_rmb": notional_rmb, "orig_cost_rmb": used_rmb, "tp1_pct": s_row["tp1_pct"],
                 "tp1_done": False, "realized_part_rmb": 0.0, "sl_price": sl_px, "sl_algo_id": algo_id,
                 "entry_ts": now_ts, "entry_time": f"{datetime.now():%Y-%m-%d %H:%M:%S}",
             }
