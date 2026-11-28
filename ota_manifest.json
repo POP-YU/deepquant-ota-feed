@@ -1,15 +1,15 @@
 {
-  "version": "11.2.13",
-  "brain_generation": 13,
-  "published_at_utc": "2026-11-28T22:14:31Z",
+  "version": "11.2.16",
+  "brain_generation": 16,
+  "published_at_utc": "2026-11-28T22:33:14Z",
   "files": {
     "models/quant_alpha_edge.npz": {
       "sha256": "f1e36870d15d995ce68acba0f160fad49ddb5f4db7953a66956db04351893ff0",
       "size": 159697
     },
     "models/quant_hf15m_edge.npz": {
-      "sha256": "adb511e072f60c3c737e32e62939900410099ed40f422a44164962769382bb7e",
-      "size": 114400
+      "sha256": "f5b37be53563b22c082352cb74e3af131f7cb6716997f4425a7962eb62367925",
+      "size": 114361
     },
     "models/quant_exit_rl_edge.npz": {
       "sha256": "9fd5257388ff8a5f1d39ea1649cb4cba189f0538b2a8cbd5a9c5316c00db3fab",
