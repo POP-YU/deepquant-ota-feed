@@ -1,14 +1,14 @@
 {
-  "version": "11.7.167",
-  "brain_generation": 167,
-  "published_at_utc": "2026-11-28T21:49:02Z",
+  "version": "11.2.10",
+  "brain_generation": 10,
+  "published_at_utc": "2026-11-28T21:53:32Z",
   "files": {
     "models/quant_alpha_edge.npz": {
       "sha256": "f1e36870d15d995ce68acba0f160fad49ddb5f4db7953a66956db04351893ff0",
       "size": 159697
     },
     "models/quant_hf15m_edge.npz": {
-      "sha256": "0f55ce33303d1b98032c941f7681460d85d7fc950a5166cc790277f25e2e9b32",
+      "sha256": "10e78fe2683406c312147f158a4e455e0792f263c4c6220d7c6b0e2d2ef5dae0",
       "size": 114443
     },
     "models/quant_exit_rl_edge.npz": {
@@ -28,8 +28,8 @@
       "size": 606
     },
     "models/omni_scenario_matrix.json": {
-      "sha256": "af64a1628582219a4b17a54ecff1060e78a55c7ce90c26c1ca880874039fda66",
-      "size": 2985
+      "sha256": "7ba633b387443ff80e70968d18670a5cd567e37b0f9dcdd91d415f0ec5cad1a1",
+      "size": 2982
     },
     "models/cross_macro_shield.json": {
       "sha256": "73e6b76df007045a5f1bd9a333da51fab95a21920effea4414e0cb252abea8d5",
@@ -48,12 +48,12 @@
       "size": 22335
     },
     "institutional_v6_engine.py": {
-      "sha256": "01f0ddcc82ffe09fe8ae553fbde24bb11c0ca9a67cb9d8f1b3c01a1828061945",
-      "size": 31627
+      "sha256": "5db1c071e5c4fb2e2d2aef213d7122dbdfea12a0d2e41711b8d29f4ca7ba158c",
+      "size": 32448
     },
     "r15_pure_stdlib_trader.py": {
-      "sha256": "b9e8c9ee94a17967e72c2ae7c2cf571018d36692a2ef3349fb84b7a2b43975f2",
-      "size": 103330
+      "sha256": "c7ba96a641b2f1a84d3dcc76f6b9621a5c6ffe1bcd9beb0b94f3d0e59d3daf4c",
+      "size": 103454
     },
     "deepquant_studio_app.py": {
       "sha256": "ee6521e12e56b287a1757093a433d01b0aa76831f0c91f99345606e7b7330afa",
