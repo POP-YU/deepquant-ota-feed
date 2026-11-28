@@ -1,15 +1,15 @@
 {
-  "version": "11.5.349",
-  "brain_generation": 349,
-  "published_at_utc": "2026-11-28T22:13:59Z",
+  "version": "11.2.13",
+  "brain_generation": 13,
+  "published_at_utc": "2026-11-28T22:14:31Z",
   "files": {
     "models/quant_alpha_edge.npz": {
       "sha256": "f1e36870d15d995ce68acba0f160fad49ddb5f4db7953a66956db04351893ff0",
       "size": 159697
     },
     "models/quant_hf15m_edge.npz": {
-      "sha256": "0f55ce33303d1b98032c941f7681460d85d7fc950a5166cc790277f25e2e9b32",
-      "size": 114443
+      "sha256": "adb511e072f60c3c737e32e62939900410099ed40f422a44164962769382bb7e",
+      "size": 114400
     },
     "models/quant_exit_rl_edge.npz": {
       "sha256": "9fd5257388ff8a5f1d39ea1649cb4cba189f0538b2a8cbd5a9c5316c00db3fab",
@@ -28,8 +28,8 @@
       "size": 606
     },
     "models/omni_scenario_matrix.json": {
-      "sha256": "f1cc836b77f55ba8d8ef898cb65c98cd04454448368f040cd0b7e2c84d2811dc",
-      "size": 2985
+      "sha256": "7ba633b387443ff80e70968d18670a5cd567e37b0f9dcdd91d415f0ec5cad1a1",
+      "size": 2982
     },
     "models/cross_macro_shield.json": {
       "sha256": "73e6b76df007045a5f1bd9a333da51fab95a21920effea4414e0cb252abea8d5",
