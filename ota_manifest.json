@@ -8,16 +8,24 @@
       "size": 114483
     },
     "models/quant_hf15m_edge.npz": {
-      "sha256": "0f55ce33303d1b98032c941f7681460d85d7fc950a5166cc790277f25e2e9b32",
-      "size": 114443
+      "sha256": "f5b37be53563b22c082352cb74e3af131f7cb6716997f4425a7962eb62367925",
+      "size": 114361
+    },
+    "models/quant_exit_rl_edge.npz": {
+      "sha256": "9fd5257388ff8a5f1d39ea1649cb4cba189f0538b2a8cbd5a9c5316c00db3fab",
+      "size": 76643
+    },
+    "models/quant_antibot_squeeze_edge.npz": {
+      "sha256": "3002fc97259cd7ed963bf6eb2176111a07eea09dd6769ad7abf176a76b698dff",
+      "size": 114477
     },
     "models/policy_brain_edge.npz": {
       "sha256": "3a640fac1428a6298b0b39dd4ffe5e3a1443573772c4248190b5548206e12c29",
       "size": 2418123
     },
     "models/colab_calibrated_params.json": {
-      "sha256": "e132368100aaaad65c4bcbf92b5f28757c5656f6399a1ec92ef554b2a8226059",
-      "size": 579
+      "sha256": "91f8e6137ab343fcdf03fb1b6f6e7fc0b22a97ed4a7695ad4442812d3637b2eb",
+      "size": 606
     },
     "models/omni_scenario_matrix.json": {
       "sha256": "13c81de6d8f59bce2cdc51ee70557ce921512ca97c6e23659de2428820c7482d",
@@ -28,12 +36,12 @@
       "size": 338
     },
     "intel_vault/quant_strategy_signals.json": {
-      "sha256": "f03282957012a50f71879eb98f47b98463b1ae5081e1ca9c517c782cba5e4711",
+      "sha256": "1c546fea29cc6dd52b1890399714212134a789e0920e4b58b391ae01a27c7e16",
       "size": 1842
     },
     "intel_vault/omni_harvest_latest.json": {
-      "sha256": "c3cc5830633da473cb7108c63cff3e894e5c81d1800daf09ade46bbf02d39119",
-      "size": 468190
+      "sha256": "cccf4f3576ece49edb23d4c650d76d0cb91c4697928e2c04981c9626b23cdafd",
+      "size": 350190
     },
     "models/V14_24MONTH_INSTITUTIONAL_AUDIT.json": {
       "sha256": "c2d2a8d55156fb78125c370eb87c6a0d7e5319ab42f1edb46ae0b253c2228344",
@@ -48,8 +56,8 @@
       "size": 11919
     },
     "institutional_v6_engine.py": {
-      "sha256": "2b93dc8d347584b6774bc7e04d1b880d6c254b551dc0c41846c4f62e14681c8a",
-      "size": 30184
+      "sha256": "6ec2507983b8c251eb9895e8038620b32debf4a13248fdda099cccfd97b0fb29",
+      "size": 32424
     },
     "r15_pure_stdlib_trader.py": {
       "sha256": "75c6b41be92f65079a20aa689dd9257fe1dd11241566f7ef66acd26bdc3024aa",

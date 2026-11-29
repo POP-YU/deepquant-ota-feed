@@ -273,6 +273,87 @@ class StdlibAlphaBrainV2:
         delta_p.write_text(json.dumps({"base_size": base_size, "dw3": [round(x, 6) for x in dw3], "db3": [round(x, 6) for x in db3]}), "utf-8")
 
 
+class StdlibExitBrainV1:
+    """
+    五核驱动第 4 核：祖师爷级持仓动态出场与防利润回吐强化神经核 (`models/quant_exit_rl_edge.npz`: 24 -> 128 -> 128 -> 3)
+    输入 24 维 = 20 维实时已收盘微观特征 + 4 维持仓状态 [cur_pnl/0.03, bars_held/24.0, giveback_from_best/0.02, tp1_done_flag]
+    输出 3 维 = [rev_p (V型反转见顶概率), cont_p (主浪延续创新高概率), trail_mult (动态吊灯收紧系数 0.72~1.28)]
+    """
+    def __init__(self, path: Path):
+        self.ready = False
+        if path.is_file():
+            try:
+                arrs = load_npz_arrays(path)
+                self.mean = unpack_floats(arrs["feat_mean"][1], arrs["feat_mean"][2])
+                self.std = [max(x, 1e-5) for x in unpack_floats(arrs["feat_std"][1], arrs["feat_std"][2])]
+                self.in_dim = len(self.mean)
+                self.hidden = arrs["w1"][0][1]
+                self.w1 = unpack_floats(arrs["w1"][1], arrs["w1"][2])
+                self.b1 = unpack_floats(arrs["b1"][1], arrs["b1"][2])
+                self.w2 = unpack_floats(arrs["w2"][1], arrs["w2"][2])
+                self.b2 = unpack_floats(arrs["b2"][1], arrs["b2"][2])
+                self.w3 = unpack_floats(arrs["w3"][1], arrs["w3"][2])
+                self.b3 = unpack_floats(arrs["b3"][1], arrs["b3"][2])
+                if self.in_dim == 24:
+                    self.ready = True
+            except Exception:
+                self.ready = False
+
+    def predict_exit(self, feat20: List[float], cur_pnl_pct: float, bars_held: float, giveback_pct: float, tp1_done: bool) -> Optional[Tuple[float, float, float]]:
+        if not self.ready or len(feat20) < 20:
+            return None
+        state4 = [
+            max(-4.0, min(5.0, cur_pnl_pct / 0.025)),
+            max(0.0, min(3.0, bars_held / 22.0)),
+            max(0.0, min(4.0, giveback_pct / 0.015)),
+            1.0 if tp1_done else 0.0,
+        ]
+        f24 = list(feat20[:20]) + state4
+        D, H = 24, self.hidden
+        x = [(f24[i] - self.mean[i]) / self.std[i] for i in range(D)]
+        h1_l = list(self.b1)
+        for i in range(D):
+            xi = x[i]
+            base = i * H
+            for j in range(H):
+                h1_l[j] += xi * self.w1[base + j]
+        h1 = [_silu(v) for v in h1_l]
+        h2_l = list(self.b2)
+        for i in range(H):
+            hi = h1[i]
+            base = i * H
+            for j in range(H):
+                h2_l[j] += hi * self.w2[base + j]
+        h2 = [_silu(h2_l[j]) + h1[j] for j in range(H)]
+        out = list(self.b3)
+        for i in range(H):
+            hi = h2[i]
+            base = i * 3
+            for k in range(3):
+                out[k] += hi * self.w3[base + k]
+        rev_p = _sigmoid(out[0])
+        cont_p = _sigmoid(out[1])
+        trail_m = 0.72 + 0.56 * _sigmoid(out[2])
+        return rev_p, cont_p, trail_m
+
+
+_EXIT_BRAIN_SINGLETON: Dict[str, object] = {"mtime": -1.0, "brain": None}
+
+
+def _get_exit_brain() -> Optional[StdlibExitBrainV1]:
+    ep = MODEL_DIR / "quant_exit_rl_edge.npz"
+    if not ep.is_file():
+        return None
+    try:
+        mt = ep.stat().st_mtime
+        if mt != _EXIT_BRAIN_SINGLETON["mtime"] or _EXIT_BRAIN_SINGLETON["brain"] is None:
+            _EXIT_BRAIN_SINGLETON["brain"] = StdlibExitBrainV1(ep)
+            _EXIT_BRAIN_SINGLETON["mtime"] = mt
+        return _EXIT_BRAIN_SINGLETON["brain"]  # type: ignore[return-value]
+    except Exception:
+        return None
+
+
 # ============================================================================
 # 2. 严格零前视偏差 20 维时序特征 + 下跌减速刹车与画门检测器
 # ============================================================================
@@ -447,6 +528,30 @@ def check_autonomous_emergency_evacuation(
     return False, ""
 
 
+def compute_dynamic_chandelier_gap(
+    atr_pct: float,
+    feat: List[float],
+    cur_pnl_pct: float,
+    bars_held: float,
+    giveback_pct: float = 0.0,
+    tp1_done: bool = True,
+) -> Tuple[float, float]:
+    """
+    V11 五核动态吊灯移动止盈宽度调节器（实盘 1C 段与压力审计 100% 共用）：
+    调用 Fleet #3 `StdlibExitBrainV1` 输出的 `trail_mult` (0.72~1.28)：
+    - 见顶反转风险上升 (`trail_mult < 1.0`) 时自动收紧吊灯宽度（最低至 0.72x）防止浮盈大幅回吐；
+    - 主浪延续概率高 (`trail_mult > 1.0`) 时温和放宽（上限锁定 1.04x 防过度宽松回吐利润）。
+    """
+    eb = _get_exit_brain()
+    if eb is not None and eb.ready and len(feat) >= 20:
+        pred = eb.predict_exit(feat, cur_pnl_pct, bars_held, giveback_pct, tp1_done)
+        if pred is not None:
+            eff_tm = max(0.72, min(1.04, float(pred[2])))
+            gap = max(0.0090, min(0.0255, 1.55 * atr_pct * eff_tm))
+            return gap, eff_tm
+    return max(0.011, min(0.025, 1.55 * atr_pct)), 1.0
+
+
 def evaluate_position_exit(
     sym: str,
     pos_side: str,
@@ -456,15 +561,29 @@ def evaluate_position_exit(
     feat: List[float],
     btc_trend_reg: float,
     macro_slope: float = 0.0,
+    giveback_pct: float = 0.0,
 ) -> Tuple[bool, str]:
     """
     全天候持仓动态退场判别器（实盘与七重评测官 100% 共用）：
     1. 时间衰减止损 (Time-Decay Stop): 持仓超 22 小时仍滞留亏损/微利区，主动护本换仓；
-    2. 大级别趋势反转退场 (Macro Regime-Flip): 仅当 240H 生命线与中周期共振反转时离场，让大波段利润充分奔跑！
+    2. V11 Fleet #3 动态逃顶出场核 (校准至真实分布 P95+ 见顶险 & Q30- 低延续分位 + 真实峰值回吐确认，杜绝虚高阈值 0 触发与过早砍主浪)；
+    3. 大级别趋势反转退场 (Macro Regime-Flip): 仅当 240H 生命线与中周期共振反转时离场，让大波段利润充分奔跑！
     """
     trend_reg = feat[11]
     if (not tp1_done) and bars_held >= 22.0 and cur_pnl_pct < 0.0015:
         return True, "⏱️持仓22h动能衰竭主动护本离场"
+    # V11 五核升级：调用 Fleet-3 动态持仓出场核（实盘校准分位：rev_p>=0.52≈P95.5+, cont_p<=0.25≈Q30-）
+    eb = _get_exit_brain()
+    if eb is not None and eb.ready and cur_pnl_pct >= 0.0085 and bars_held >= 2.0:
+        pred = eb.predict_exit(feat, cur_pnl_pct, bars_held, max(0.0, giveback_pct), tp1_done)
+        if pred is not None:
+            rev_p, cont_p, trail_m = pred
+            # 主防回吐逃顶档：持仓 >=3h 且已现 >=0.30% 冲高回落，同时见顶险进入高危分位且主浪延续概率跌破低位
+            if bars_held >= 3.0 and giveback_pct >= 0.0030 and rev_p >= 0.52 and cont_p <= 0.25:
+                return True, f"🎯AI出场核精准逃顶锁利(见顶险{rev_p*100:.0f}%/延续{cont_p*100:.0f}%/回吐{giveback_pct*100:.2f}%/吊灯{trail_m:.2f}x)"
+            # 极端垂直见顶熔断档 (P99.8+ 断崖反转信号兜底)
+            if rev_p >= 0.78 and cont_p <= 0.18:
+                return True, f"🎯AI出场核极端见顶逃生(见顶险{rev_p*100:.0f}%/延续{cont_p*100:.0f}%)"
     if pos_side == "SHORT":
         if trend_reg >= 0.30 and (btc_trend_reg >= 0.22 or macro_slope >= 0.015):
             return True, "🔄大级别空翻多提前保护离场"
@@ -1337,6 +1456,7 @@ def _autonomous_bootstrap_and_ota() -> None:
             "deepquant_studio_app.py",
             "models/quant_alpha_edge.npz",
             "models/quant_hf15m_edge.npz",
+            "models/quant_exit_rl_edge.npz",
             "models/policy_brain_edge.npz",
             "models/colab_calibrated_params.json",
             "models/omni_scenario_matrix.json",
@@ -1800,11 +1920,19 @@ def run_v5_cycle(initial_capital: float) -> None:
         atr_p = sig_map[sym]["atr_pct"]
         pnl_pct = (mark_px / ep - 1.0) if side == "LONG" else (1.0 - mark_px / ep)
         bars_held = max(0.0, (now_ts - float(pos.get("entry_ts", now_ts))) / 3600.0)
+        if side == "LONG":
+            pos["best_price"] = max(float(pos.get("best_price", ep)), bid1)
+            giveback_pct = max(0.0, float(pos["best_price"]) / max(mark_px, 1e-8) - 1.0)
+        else:
+            pos["best_price"] = min(float(pos.get("best_price", ep)), ask1)
+            giveback_pct = max(0.0, mark_px / max(float(pos["best_price"]), 1e-8) - 1.0)
 
-        # 1A. 最高优先级：AI 全自动黑天鹅逃生哨兵 + 止损检查 + 时间止损/大级别结构反转离场
+        # 1A. 最高优先级：AI 全自动黑天鹅逃生哨兵 + 止损检查 + 时间止损/AI动态逃顶/大级别结构反转离场
         auto_evac, evac_reason = check_autonomous_emergency_evacuation(sym, side, bid1, ask1, mkts[sym]["plumb"], macro_guard, day_dd, cross_asset_panic)
         hit_sl = (mark_px <= sl_px) if side == "LONG" else (mark_px >= sl_px)
-        dyn_exit, dyn_reason = evaluate_position_exit(sym, side, bars_held, pnl_pct, bool(pos.get("tp1_done")), sig_map[sym]["feat"], btc_trend_reg, sig_map[sym]["macro_slope"])
+        dyn_exit, dyn_reason = evaluate_position_exit(
+            sym, side, bars_held, pnl_pct, bool(pos.get("tp1_done")), sig_map[sym]["feat"], btc_trend_reg, sig_map[sym]["macro_slope"], giveback_pct=giveback_pct
+        )
         if auto_evac or hit_sl or dyn_exit:
             if auto_evac:
                 # 触发黑天鹅自动逃生后强制进入 8 小时避险冷静锁 (Post-KillSwitch Cooldown)
@@ -1880,9 +2008,9 @@ def run_v5_cycle(initial_capital: float) -> None:
                 state["idle_since_ts"] = now_ts
                 continue
 
-        # 1C. 锁利后 ATR 吊灯移动止盈跟进
+        # 1C. 锁利后 V11 AI 动态吊灯移动止盈跟进 (Fleet #3 `trail_mult` 实时收紧/调节吊灯宽度)
         if sym in state["positions"] and pos.get("tp1_done"):
-            gap = max(0.011, min(0.025, 1.55 * atr_p))
+            gap, trail_m = compute_dynamic_chandelier_gap(atr_p, sig_map[sym]["feat"], pnl_pct, bars_held, giveback_pct, True)
             if side == "LONG":
                 new_sl = round(float(pos["best_price"]) * (1.0 - gap), 6)
                 if new_sl > float(pos["sl_price"]) * 1.003:
