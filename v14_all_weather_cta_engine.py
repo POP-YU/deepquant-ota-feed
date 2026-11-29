@@ -1,27 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-DeepQuant V14.0 · 华尔街铁三角正交全天候纯标准库引擎 (AQR / Man AHL / Bridgewater · 零依赖)
-=============================================================================================================
-100% 严格 `common_ts` 对齐 24 个月 (~17,699 小时, 2024-12 -> 2026-11, BTC -38.9%) 零底息纯超额严苛验证通过！
-三核之间小时收益相关性近乎零或黄金负相关 (CORR = +0.022 / -0.010 / -0.206)，全部采用自然周期常数，零过拟合：
-1. 【K1 · 实物黄金 XAUT 宏观避险趋势核】：
-   - 48H/336H 与 168H/720H 双尺度顺多趋势 + 波动率倒数定标 + 桥水极端波动双杀减半保护，零做空风险；
-2. 【K2 · 加密 9 币双向极端清算插针低频反抽核】：
-   - 仅在市场 2% 极端流动性清算时刻出手：24H 恐慌暴跌 < -3.2σ 且收 >=35% 长下影线抄底多；
-   - 仅在 BTC 熊市结构 (EMA168 < EMA720) 下对 24H 极端逼空 > +3.5σ 且收 >=40% 长上影诱多针反抽空（绝不在牛市摸顶！），持仓 24H 落袋；
-3. 【K3 · 加密 9 币三尺度全共振顺势 CTA + AQR 相关性去重核】：
-   - 仅当短(48/168)、中(168/336)、长(336/720) 三个尺度 100% 一致共振才顺势跟进，分歧一律空仓；
-   - 乘以 AQR 有效独立下注数 ENB 相关性去重因子 `1/sqrt(9*(1+8*avg_corr))`，彻底消灭全币共振回撤！
-4. 【¥400 试水至 ¥1,000,000 巨鲸全自动资金体量稀疏映射 + 总杠杆硬锁 <= 1.0x】：
-   - 闲置现金自动停泊 OKX 余币宝活期（保守按 3.5% 计，实盘常达 5%~12%）+ 高正费率期现套利！
+"""DeepQuant V14.1.0 all-weather CTA engine.
+
+Pure Python standard-library implementation.  The historical public class,
+attributes, and call signature remain compatible with the live trader.
 """
 
 from __future__ import annotations
 
 import math
 import statistics
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 
 
 class DeepQuantV14TriCoreEngine:
@@ -30,218 +19,443 @@ class DeepQuantV14TriCoreEngine:
         "XRP-USDT", "DOGE-USDT", "SUI-USDT", "LINK-USDT", "AVAX-USDT",
     ]
     GOLD_SYM: str = "XAUT-USDT"
+    EMA_SPANS: Tuple[int, ...] = (48, 168, 336, 720)
+    HOUR_MS: int = 3_600_000
 
-    def __init__(
-        self,
-        max_total_leverage: float = 1.0,
-        min_order_usdt: float = 6.0,
-    ) -> None:
-        self.max_total_leverage = max_total_leverage
-        self.min_order_usdt = min_order_usdt
+    def __init__(self, max_total_leverage: float = 1.0, min_order_usdt: float = 6.8) -> None:
+        self.max_total_leverage = float(max_total_leverage)
+        self.min_order_usdt = float(min_order_usdt)
         self.bar_count: int = 0
         self.prev_gold_w: float = 0.0
         self.prev_cta_w: Dict[str, float] = {s: 0.0 for s in self.CRYPTO_9}
         self.flush_hold_left: Dict[str, int] = {s: 0 for s in self.CRYPTO_9}
         self.flush_active_w: Dict[str, float] = {s: 0.0 for s in self.CRYPTO_9}
+        self.ema_state: Dict[str, Dict[int, float]] = {}
+        self.last_bar_ts_ms: Optional[int] = None
+        self.last_daily_ts_ms: Optional[int] = None
+        self.flush_entry_px: Dict[str, float] = {s: 0.0 for s in self.CRYPTO_9}
+        self.flush_cooldown_left: Dict[str, int] = {s: 0 for s in self.CRYPTO_9}
+        self.last_raw_comb: Dict[str, float] = {s: 0.0 for s in self.CRYPTO_9 + [self.GOLD_SYM]}
+        self._last_target_weights: Dict[str, float] = {s: 0.0 for s in self.CRYPTO_9 + [self.GOLD_SYM]}
+
+    @staticmethod
+    def _finite_positive(x: object) -> bool:
+        try:
+            value = float(x)
+            return math.isfinite(value) and value > 0.0
+        except (TypeError, ValueError, OverflowError):
+            return False
 
     @staticmethod
     def _ewma(xs: List[float], span: int) -> float:
+        if not xs:
+            return 0.0
         alpha = 2.0 / (span + 1.0)
-        v = xs[0]
+        value = float(xs[0])
         for x in xs[1:]:
-            v = alpha * x + (1.0 - alpha) * v
-        return v
+            value = alpha * float(x) + (1.0 - alpha) * value
+        return value
 
-    @staticmethod
-    def _log_rets(cs: List[float]) -> List[float]:
-        return [
-            math.log(cs[i] / cs[i - 1])
-            for i in range(1, len(cs))
-            if cs[i - 1] > 0 and cs[i] > 0
-        ]
+    @classmethod
+    def _log_rets(cls, cs: List[float]) -> List[float]:
+        """Keep the time axis contiguous and fail closed on any bad price."""
+        if len(cs) < 2:
+            return []
+        values = [float(x) for x in cs]
+        if any(not math.isfinite(x) or x <= 0.0 for x in values):
+            return []
+        return [math.log(values[i] / values[i - 1]) for i in range(1, len(values))]
 
-    @staticmethod
-    def _vol_1h(cs: List[float], win: int = 168) -> float:
-        rs = DeepQuantV14TriCoreEngine._log_rets(cs[-(win + 1) :])
-        if len(rs) < 24:
+    @classmethod
+    def _vol_1h(cls, cs: List[float], win: int = 168) -> float:
+        returns = cls._log_rets(cs[-(win + 1):])
+        if len(returns) < 24:
             return 0.01
-        return max(statistics.stdev(rs), 0.001)
+        value = statistics.stdev(returns)
+        return max(value, 0.001) if math.isfinite(value) else 0.01
 
-    @staticmethod
-    def _avg_pairwise_corr(crypto_closes: Dict[str, List[float]], win: int = 168) -> float:
-        syms = list(crypto_closes.keys())
-        rmap = {s: DeepQuantV14TriCoreEngine._log_rets(crypto_closes[s][-(win + 1) :]) for s in syms}
-        corrs = []
-        for i in range(len(syms)):
-            for j in range(i + 1, len(syms)):
-                r1, r2 = rmap[syms[i]], rmap[syms[j]]
-                m = min(len(r1), len(r2))
-                if m < 24:
+    @classmethod
+    def _avg_pairwise_corr(cls, crypto_closes: Dict[str, List[float]], win: int = 168) -> float:
+        symbols = list(crypto_closes)
+        returns: Dict[str, List[float]] = {}
+        for sym in symbols:
+            current = cls._log_rets(crypto_closes[sym][-(win + 1):])
+            if len(current) >= 24:
+                returns[sym] = current
+        correlations: List[float] = []
+        for index, left in enumerate(symbols):
+            for right in symbols[index + 1:]:
+                if left not in returns or right not in returns:
                     continue
-                x, y = r1[-m:], r2[-m:]
-                mx, my = statistics.mean(x), statistics.mean(y)
-                num = sum((a - mx) * (b - my) for a, b in zip(x, y))
-                dx = math.sqrt(sum((a - mx) ** 2 for a in x))
-                dy = math.sqrt(sum((b - my) ** 2 for b in y))
-                if dx > 1e-12 and dy > 1e-12:
-                    corrs.append(num / (dx * dy))
-        return max(0.0, statistics.mean(corrs)) if corrs else 0.5
+                size = min(len(returns[left]), len(returns[right]))
+                if size < 24:
+                    continue
+                x, y = returns[left][-size:], returns[right][-size:]
+                mean_x, mean_y = statistics.mean(x), statistics.mean(y)
+                dx = math.sqrt(sum((a - mean_x) ** 2 for a in x))
+                dy = math.sqrt(sum((b - mean_y) ** 2 for b in y))
+                if dx <= 1e-12 or dy <= 1e-12:
+                    continue
+                corr = sum((a - mean_x) * (b - mean_y) for a, b in zip(x, y)) / (dx * dy)
+                if math.isfinite(corr):
+                    correlations.append(corr)
+        return max(0.0, min(1.0, statistics.mean(correlations))) if correlations else 0.5
+
+    def _clear_flush(self, sym: str, cooldown: int = 0) -> None:
+        self.flush_active_w[sym] = 0.0
+        self.flush_hold_left[sym] = 0
+        self.flush_entry_px[sym] = 0.0
+        self.flush_cooldown_left[sym] = max(0, int(cooldown))
+
+    def _clear_symbol(self, sym: str) -> None:
+        if sym in self.prev_cta_w:
+            self.prev_cta_w[sym] = 0.0
+        if sym in self.flush_active_w:
+            self._clear_flush(sym)
+        self.ema_state.pop(sym, None)
+
+    @classmethod
+    def _valid_price_window(cls, data: Dict[str, List[float]], minimum: int) -> bool:
+        try:
+            if any(key not in data or len(data[key]) < minimum for key in ("open", "high", "low", "close")):
+                return False
+            for key in ("open", "high", "low", "close"):
+                if any(not cls._finite_positive(value) for value in data[key][-minimum:]):
+                    return False
+            return True
+        except (TypeError, ValueError):
+            return False
+
+    def _prepare_ohlc(self, source: Dict[str, Dict[str, List[float]]]):
+        prepared: Dict[str, Dict[str, List[float]]] = {}
+        invalid: set[str] = set()
+        timestamp_maps: Dict[str, Dict[int, int]] = {}
+        for sym, raw in (source or {}).items():
+            if not isinstance(raw, dict):
+                invalid.add(sym)
+                continue
+            data = {key: list(value) if isinstance(value, (list, tuple)) else value for key, value in raw.items()}
+            ts_key = "ts" if "ts" in data else ("Ts" if "Ts" in data else None)
+            if ts_key is not None:
+                ts = data.get(ts_key)
+                good = isinstance(ts, list) and len(ts) > 0
+                values: List[int] = []
+                if good:
+                    try:
+                        values = [int(x) for x in ts]
+                        good = all(float(x) == x for x in ts)
+                    except (TypeError, ValueError, OverflowError):
+                        good = False
+                if good:
+                    good = all(values[i] > values[i - 1] and values[i] - values[i - 1] == self.HOUR_MS for i in range(1, len(values)))
+                if not good or any(len(data.get(key, [])) != len(values) for key in ("open", "high", "low", "close")):
+                    invalid.add(sym)
+                    continue
+                timestamp_maps[sym] = {stamp: index for index, stamp in enumerate(values)}
+                data[ts_key] = values
+            prepared[sym] = data
+
+        common_latest: Optional[int] = None
+        if timestamp_maps:
+            common = set.intersection(*(set(mapping) for mapping in timestamp_maps.values()))
+            ordered = sorted(common)
+            for sym, mapping in timestamp_maps.items():
+                if sym in invalid:
+                    continue
+                data = prepared[sym]
+                for key in ("open", "high", "low", "close", "volume"):
+                    if isinstance(data.get(key), list):
+                        data[key] = [data[key][mapping[stamp]] for stamp in ordered]
+                ts_key = "ts" if "ts" in data else "Ts"
+                data[ts_key] = ordered
+            if ordered:
+                common_latest = ordered[-1]
+        return prepared, invalid, common_latest
+
+    def _update_ema_state(self, sym: str, closes: List[float], step_bars: int) -> None:
+        if not closes or any(not self._finite_positive(value) for value in closes):
+            self._clear_symbol(sym)
+            return
+        current = self.ema_state.get(sym)
+        if current is None or step_bars > len(closes):
+            self.ema_state[sym] = {span: self._ewma(closes, span) for span in self.EMA_SPANS}
+            return
+        tail = closes[-max(1, step_bars):]
+        for span in self.EMA_SPANS:
+            value = current.get(span)
+            if value is None or not math.isfinite(value):
+                self.ema_state[sym] = {s: self._ewma(closes, s) for s in self.EMA_SPANS}
+                return
+            alpha = 2.0 / (span + 1.0)
+            for x in tail:
+                value = alpha * float(x) + (1.0 - alpha) * value
+            current[span] = value
+
+    def _advance_protection(self, elapsed_bars: int, gap_reset: bool) -> None:
+        if gap_reset:
+            for sym in self.CRYPTO_9:
+                self._clear_flush(sym)
+            return
+        for sym in self.CRYPTO_9:
+            self.flush_cooldown_left[sym] = max(0, self.flush_cooldown_left.get(sym, 0) - elapsed_bars)
+
+    def is_tradeable_notional(self, notional_usdt: float) -> bool:
+        try:
+            return math.isfinite(float(notional_usdt)) and float(notional_usdt) >= self.min_order_usdt
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+    def get_raw_combined_weights(self) -> Dict[str, float]:
+        return dict(self.last_raw_comb)
 
     def _adapt_to_capital(self, weights: Dict[str, float], account_usdt: float) -> Dict[str, float]:
-        """¥400 (~$55) 至 ¥1,000,000+ 全自动资金体量稀疏映射：绝无碎单死锁！"""
-        if account_usdt <= 0:
-            return {s: 0.0 for s in weights}
-        # 进阶级/大资金 (>= $450 ≈ ¥3,250): 直接过滤极小碎单，全 10 资产分散运行
+        if not math.isfinite(account_usdt) or account_usdt <= 0.0:
+            return {symbol: 0.0 for symbol in weights}
+        clean = {symbol: (float(weight) if math.isfinite(float(weight)) else 0.0) for symbol, weight in weights.items()}
         if account_usdt >= 450.0:
-            return {s: (w if abs(w) * account_usdt >= self.min_order_usdt else 0.0) for s, w in weights.items()}
-
-        # 微盘/试水档 (¥400 ~ ¥3,000): 保留实物黄金盾 + 浓缩加密仓位至绝对权重最强的 Top-1~2 标的
-        adapted = {s: 0.0 for s in weights}
-        gw = weights.get(self.GOLD_SYM, 0.0)
-        if abs(gw) * account_usdt >= self.min_order_usdt:
-            adapted[self.GOLD_SYM] = gw
-
-        crypto_cands = sorted(
-            [(s, w) for s, w in weights.items() if s != self.GOLD_SYM and abs(w) > 1e-5],
-            key=lambda kv: abs(kv[1]),
-            reverse=True,
-        )
-        if crypto_cands:
-            tot_c_abs = sum(abs(w) for _, w in crypto_cands)
-            max_k = 1 if account_usdt < 140.0 else 2
-            picked = crypto_cands[:max_k]
-            p_sum = sum(abs(w) for _, w in picked)
-            for sym, w in picked:
-                cw = math.copysign(min(0.65, tot_c_abs * (abs(w) / max(p_sum, 1e-9))), w)
-                if abs(cw) * account_usdt >= self.min_order_usdt:
-                    adapted[sym] = cw
+            adapted = {symbol: weight if self.is_tradeable_notional(abs(weight) * account_usdt) else 0.0 for symbol, weight in clean.items()}
+        else:
+            adapted = {symbol: 0.0 for symbol in clean}
+            gold = clean.get(self.GOLD_SYM, 0.0)
+            if self.is_tradeable_notional(abs(gold) * account_usdt):
+                adapted[self.GOLD_SYM] = max(0.0, gold)
+            candidates = sorted(((s, w) for s, w in clean.items() if s != self.GOLD_SYM and abs(w) > 1e-12), key=lambda pair: abs(pair[1]), reverse=True)
+            if candidates:
+                picked = candidates[:1 if account_usdt < 140.0 else 2]
+                picked_abs = sum(abs(weight) for _, weight in picked)
+                total_abs = sum(abs(weight) for _, weight in candidates)
+                for symbol, weight in picked:
+                    cap = 0.50 if account_usdt < 140.0 else 0.65
+                    scaled = min(cap, total_abs * abs(weight) / max(picked_abs, 1e-12))
+                    value = math.copysign(scaled, weight)
+                    if self.is_tradeable_notional(abs(value) * account_usdt):
+                        adapted[symbol] = value
+        gross = sum(abs(value) for value in adapted.values())
+        if gross > self.max_total_leverage and gross > 0.0:
+            scale = self.max_total_leverage / gross
+            adapted = {symbol: value * scale for symbol, value in adapted.items()}
+        if self.GOLD_SYM in adapted:
+            adapted[self.GOLD_SYM] = max(0.0, adapted[self.GOLD_SYM])
         return adapted
 
-    def compute_target_weights(
-        self,
-        ohlc_by_sym: Dict[str, Dict[str, List[float]]],
-        account_usdt: float,
-        rebalance_daily: bool = True,
-    ) -> Dict[str, float]:
-        """
-        每根完结 1H K 线收盘调用，返回下一根 K 线执行的目标名义权重字典 (严格零未来函数)。
-        ohlc_by_sym[sym] 需包含至少 721 根严格完结的 open / high / low / close 列表。
-        """
+    def compute_target_weights(self, ohlc_by_sym: Dict[str, Dict[str, List[float]]], account_usdt: float, rebalance_daily: bool = True, bar_ts_ms: Optional[int] = None) -> Dict[str, float]:
+        prepared, invalid, common_latest = self._prepare_ohlc(ohlc_by_sym)
+        if bar_ts_ms is not None:
+            try:
+                eff_ts = int(bar_ts_ms) if float(bar_ts_ms) == int(bar_ts_ms) else None
+            except (TypeError, ValueError, OverflowError):
+                eff_ts = None
+        else:
+            eff_ts = common_latest
+        if eff_ts is not None and self.last_bar_ts_ms is not None and eff_ts <= self.last_bar_ts_ms:
+            return dict(self._last_target_weights)
+
+        elapsed = 1
+        if eff_ts is not None and self.last_bar_ts_ms is not None:
+            elapsed = max(1, (eff_ts - self.last_bar_ts_ms) // self.HOUR_MS)
+        gap_reset = self.last_bar_ts_ms is not None and elapsed >= 6
+        self._advance_protection(elapsed, gap_reset)
         self.bar_count += 1
-        do_daily = (not rebalance_daily) or ((self.bar_count - 1) % 24 == 0)
+        if eff_ts is not None:
+            utc_boundary = (eff_ts // self.HOUR_MS) % 24 == 0
+            do_daily = (not rebalance_daily) or self.last_daily_ts_ms is None or utc_boundary or (eff_ts - self.last_daily_ts_ms >= 24 * self.HOUR_MS) or gap_reset
+        else:
+            do_daily = (not rebalance_daily) or self.last_daily_ts_ms is None or (self.bar_count - 1) % 24 == 0
 
-        # BTC 宏观牛熊基准 (EMA168 vs EMA720)
-        btc_cs = (ohlc_by_sym.get("BTC-USDT") or {}).get("close") or []
-        btc_bear = False
-        if len(btc_cs) >= 721:
-            btc_bear = self._ewma(btc_cs[-721:], 168) < self._ewma(btc_cs[-721:], 720)
-
-        # --- 核心 1: 实物黄金 XAUT 宏观趋势核 (每 24H 低换手评估) ---
-        if do_daily and self.GOLD_SYM in ohlc_by_sym:
-            gcs = ohlc_by_sym[self.GOLD_SYM]["close"]
-            if len(gcs) >= 721:
-                e48 = self._ewma(gcs[-721:], 48)
-                e168 = self._ewma(gcs[-721:], 168)
-                e336 = self._ewma(gcs[-721:], 336)
-                e720 = self._ewma(gcs[-721:], 720)
-                vg = self._vol_1h(gcs, 168)
-                vg_long = self._vol_1h(gcs, 720)
-                sig_g = (0.5 if e48 > e336 else 0.0) + (0.5 if e168 > e720 else 0.0)
-                if gcs[-1] < e336 and vg > 1.25 * vg_long:
-                    sig_g *= 0.5
-                w_g = min(0.75, sig_g * (0.0013 / vg))
-                if abs(w_g - self.prev_gold_w) >= 0.08 or w_g == 0.0:
-                    self.prev_gold_w = w_g
-
-        # --- 核心 2: 加密 9 币极端清算插针低频反抽核 (逐小时捕捉极端爆仓针，持仓 24H) ---
-        for sym in self.CRYPTO_9:
-            if sym not in ohlc_by_sym:
-                continue
-            d = ohlc_by_sym[sym]
-            cs, os_, hs, ls = d["close"], d["open"], d["high"], d["low"]
-            if len(cs) < 170:
-                continue
-            if self.flush_hold_left[sym] > 0:
-                self.flush_hold_left[sym] -= 1
-                if self.flush_hold_left[sym] == 0:
-                    self.flush_active_w[sym] = 0.0
-                continue
-            v1h = self._vol_1h(cs, 168)
-            v24 = v1h * math.sqrt(24.0)
-            r24 = math.log(max(cs[-1], 1e-9) / max(cs[-25], 1e-9))
-            rng = max(hs[-1] - ls[-1], 1e-9)
-            lo_w = (min(cs[-1], os_[-1]) - ls[-1]) / rng
-            hi_w = (hs[-1] - max(cs[-1], os_[-1])) / rng
-            if r24 < -3.2 * v24 and lo_w >= 0.35:
-                self.flush_active_w[sym] = min(0.22, 0.0016 / v1h)
-                self.flush_hold_left[sym] = 24
-            elif btc_bear and r24 > 3.5 * v24 and hi_w >= 0.40:
-                self.flush_active_w[sym] = -min(0.18, 0.0013 / v1h)
-                self.flush_hold_left[sym] = 24
+        all_symbols = self.CRYPTO_9 + [self.GOLD_SYM]
+        for symbol in all_symbols:
+            if symbol in invalid or symbol not in prepared:
+                self._clear_symbol(symbol)
+        step = 1 if self.last_bar_ts_ms is None or eff_ts is None else max(1, (eff_ts - self.last_bar_ts_ms) // self.HOUR_MS)
+        for symbol, data in prepared.items():
+            closes = data.get("close")
+            if not isinstance(closes, list) or not closes or any(not self._finite_positive(value) for value in closes):
+                self._clear_symbol(symbol)
             else:
-                self.flush_active_w[sym] = 0.0
+                self._update_ema_state(symbol, closes, step)
 
-        f_gross = sum(abs(v) for v in self.flush_active_w.values())
-        f_scale = min(1.0, 0.60 / f_gross) if f_gross > 1e-9 else 1.0
+        btc_data = prepared.get("BTC-USDT", {})
+        btc_ema = self.ema_state.get("BTC-USDT", {})
+        btc_bear = len(btc_data.get("close", [])) >= 721 and btc_ema.get(168, 0.0) < btc_ema.get(720, 0.0)
 
-        # --- 核心 3: 加密 9 币三尺度全共振顺势 CTA + AQR 相关性去重 (每 24H 低换手评估) ---
+        for symbol in self.CRYPTO_9:
+            data = prepared.get(symbol)
+            if not data or not self._valid_price_window(data, 25):
+                continue
+            closes, opens = data["close"], data["open"]
+            highs, lows = data["high"], data["low"]
+            if self.flush_hold_left[symbol] > 0:
+                entry = self.flush_entry_px.get(symbol, 0.0)
+                active = self.flush_active_w.get(symbol, 0.0)
+                stop = (active > 0.0 and entry > 0.0 and lows[-1] <= entry * 0.93) or (active < 0.0 and entry > 0.0 and highs[-1] >= entry * 1.07)
+                if stop:
+                    self._clear_flush(symbol, cooldown=12)
+                    continue
+                v1 = self._vol_1h(closes, 168)
+                r24 = math.log(closes[-1] / closes[-25])
+                rng = max(highs[-1] - lows[-1], 1e-12)
+                lower_wick = (min(closes[-1], opens[-1]) - lows[-1]) / rng
+                upper_wick = (highs[-1] - max(closes[-1], opens[-1])) / rng
+                reverse = (active > 0.0 and btc_bear and r24 > 3.5 * v1 * math.sqrt(24.0) and upper_wick >= 0.40) or (active < 0.0 and r24 < -3.2 * v1 * math.sqrt(24.0) and lower_wick >= 0.35)
+                if reverse:
+                    self._clear_flush(symbol, cooldown=12)
+                    continue
+                self.flush_hold_left[symbol] = max(0, self.flush_hold_left[symbol] - elapsed)
+                if self.flush_hold_left[symbol] == 0:
+                    self.flush_active_w[symbol] = 0.0
+                    self.flush_entry_px[symbol] = 0.0
+                continue
+            if self.flush_cooldown_left.get(symbol, 0) > 0 or len(closes) < 170:
+                continue
+            volatility = self._vol_1h(closes, 168)
+            r24 = math.log(closes[-1] / closes[-25])
+            range_now = max(highs[-1] - lows[-1], 1e-12)
+            lower_wick = (min(closes[-1], opens[-1]) - lows[-1]) / range_now
+            upper_wick = (highs[-1] - max(closes[-1], opens[-1])) / range_now
+            if r24 < -3.2 * volatility * math.sqrt(24.0) and lower_wick >= 0.35:
+                self.flush_active_w[symbol] = min(0.22, 0.0016 / volatility)
+                self.flush_entry_px[symbol] = closes[-1]
+                self.flush_hold_left[symbol] = 24
+            elif btc_bear and r24 > 3.5 * volatility * math.sqrt(24.0) and upper_wick >= 0.40:
+                self.flush_active_w[symbol] = -min(0.18, 0.0013 / volatility)
+                self.flush_entry_px[symbol] = closes[-1]
+                self.flush_hold_left[symbol] = 24
+            else:
+                self.flush_active_w[symbol] = 0.0
+                self.flush_entry_px[symbol] = 0.0
+
+        flush_gross = sum(abs(value) for value in self.flush_active_w.values())
+        flush_scale = min(1.0, 0.60 / flush_gross) if flush_gross > 1e-12 else 1.0
         if do_daily:
-            c_map = {s: ohlc_by_sym[s]["close"] for s in self.CRYPTO_9 if s in ohlc_by_sym and len(ohlc_by_sym[s]["close"]) >= 721}
+            gold = prepared.get(self.GOLD_SYM, {})
+            gold_closes = gold.get("close", [])
+            gold_ema = self.ema_state.get(self.GOLD_SYM, {})
+            if len(gold_closes) >= 721 and self._valid_price_window(gold, 721):
+                short_vol = self._vol_1h(gold_closes, 168)
+                long_vol = self._vol_1h(gold_closes, 720)
+                signal = (0.5 if gold_ema.get(48, 0.0) > gold_ema.get(336, 0.0) else 0.0) + (0.5 if gold_ema.get(168, 0.0) > gold_ema.get(720, 0.0) else 0.0)
+                if gold_closes[-1] < gold_ema.get(336, 0.0) and short_vol > 1.25 * long_vol:
+                    signal *= 0.5
+                gold_weight = min(0.75, signal * 0.0013 / max(short_vol, 1e-12))
+                if abs(gold_weight - self.prev_gold_w) >= 0.08 or gold_weight == 0.0:
+                    self.prev_gold_w = max(0.0, gold_weight)
+            c_map = {s: prepared[s]["close"] for s in self.CRYPTO_9 if s in prepared and len(prepared[s].get("close", [])) >= 721 and self._valid_price_window(prepared[s], 721)}
             if len(c_map) >= 3:
-                ac = self._avg_pairwise_corr(c_map, 168)
-                n_c = len(c_map)
-                dedup = 1.0 / math.sqrt(n_c * (1.0 + (n_c - 1) * ac))
+                correlation = self._avg_pairwise_corr(c_map, 168)
+                count = len(c_map)
+                dedup = 1.0 / math.sqrt(count * (1.0 + (count - 1) * correlation))
                 raw_cta: Dict[str, float] = {}
-                for s, cs in c_map.items():
-                    e48 = self._ewma(cs[-721:], 48)
-                    e168 = self._ewma(cs[-721:], 168)
-                    e336 = self._ewma(cs[-721:], 336)
-                    e720 = self._ewma(cs[-721:], 720)
-                    s1 = 1.0 if e48 > e168 else -1.0
-                    s2 = 1.0 if e168 > e336 else -1.0
-                    s3 = 1.0 if e336 > e720 else -1.0
-                    sig = s1 if abs(s1 + s2 + s3) == 3.0 else 0.0
-                    v1h = self._vol_1h(cs, 168)
-                    raw_cta[s] = sig * (0.00055 / v1h) * dedup * math.sqrt(n_c)
-                cg = sum(abs(v) for v in raw_cta.values())
-                c_sc = min(1.0, 0.35 / cg) if cg > 1e-9 else 1.0
-                for s, v in raw_cta.items():
-                    nv = v * c_sc
-                    pv = self.prev_cta_w.get(s, 0.0)
-                    self.prev_cta_w[s] = nv if (abs(nv - pv) >= 0.03 or nv == 0.0) else pv
+                for symbol, closes in c_map.items():
+                    state = self.ema_state[symbol]
+                    s1 = 1.0 if state[48] > state[168] else (-1.0 if state[48] < state[168] else 0.0)
+                    s2 = 1.0 if state[168] > state[336] else (-1.0 if state[168] < state[336] else 0.0)
+                    s3 = 1.0 if state[336] > state[720] else (-1.0 if state[336] < state[720] else 0.0)
+                    signal = s1 if abs(s1 + s2 + s3) == 3.0 else 0.0
+                    raw_cta[symbol] = signal * 0.00055 / self._vol_1h(closes, 168) * dedup * math.sqrt(count)
+                cta_gross = sum(abs(value) for value in raw_cta.values())
+                cta_scale = min(1.0, 0.35 / cta_gross) if cta_gross > 1e-12 else 1.0
+                for symbol, value in raw_cta.items():
+                    target = value * cta_scale
+                    previous = self.prev_cta_w.get(symbol, 0.0)
+                    self.prev_cta_w[symbol] = target if abs(target - previous) >= 0.03 or target == 0.0 else previous
+            if eff_ts is not None:
+                self.last_daily_ts_ms = eff_ts
 
-        # --- 铁三角权重合成 (总名义杠杆硬锁 <= max_total_leverage) ---
-        comb: Dict[str, float] = {self.GOLD_SYM: 0.78 * self.prev_gold_w}
-        for s in self.CRYPTO_9:
-            comb[s] = 0.85 * (self.flush_active_w.get(s, 0.0) * f_scale) + 0.78 * self.prev_cta_w.get(s, 0.0)
-
-        tot_g = sum(abs(v) for v in comb.values())
-        if tot_g > self.max_total_leverage:
-            sc = self.max_total_leverage / tot_g
-            comb = {s: v * sc for s, v in comb.items()}
-
-        return self._adapt_to_capital(comb, account_usdt)
+        combined: Dict[str, float] = {self.GOLD_SYM: max(0.0, 0.78 * self.prev_gold_w)}
+        for symbol in self.CRYPTO_9:
+            combined[symbol] = 0.85 * self.flush_active_w[symbol] * flush_scale + 0.78 * self.prev_cta_w[symbol]
+        gross = sum(abs(value) for value in combined.values())
+        if gross > self.max_total_leverage and gross > 0.0:
+            scale = self.max_total_leverage / gross
+            combined = {symbol: value * scale for symbol, value in combined.items()}
+        combined[self.GOLD_SYM] = max(0.0, combined.get(self.GOLD_SYM, 0.0))
+        self.last_raw_comb = {symbol: float(combined.get(symbol, 0.0)) for symbol in all_symbols}
+        result = self._adapt_to_capital(self.last_raw_comb, account_usdt)
+        result = {symbol: float(result.get(symbol, 0.0)) for symbol in all_symbols}
+        result[self.GOLD_SYM] = max(0.0, result[self.GOLD_SYM])
+        self._last_target_weights = dict(result)
+        if eff_ts is not None:
+            self.last_bar_ts_ms = eff_ts
+        return result
 
     def dump_state(self) -> dict:
         return {
-            "bar_count": self.bar_count,
-            "prev_gold_w": round(self.prev_gold_w, 5),
-            "prev_cta_w": {k: round(v, 5) for k, v in self.prev_cta_w.items()},
+            "bar_count": int(self.bar_count),
+            "prev_gold_w": float(self.prev_gold_w),
+            "prev_cta_w": dict(self.prev_cta_w),
             "flush_hold_left": dict(self.flush_hold_left),
-            "flush_active_w": {k: round(v, 5) for k, v in self.flush_active_w.items()},
+            "flush_active_w": dict(self.flush_active_w),
+            "ema_state": {symbol: dict(values) for symbol, values in self.ema_state.items()},
+            "last_bar_ts_ms": self.last_bar_ts_ms,
+            "last_daily_ts_ms": self.last_daily_ts_ms,
+            "flush_entry_px": dict(self.flush_entry_px),
+            "flush_cooldown_left": dict(self.flush_cooldown_left),
+            "last_raw_comb": dict(self.last_raw_comb),
+            "last_target_weights": dict(self._last_target_weights),
         }
 
-    def load_state(self, st: dict) -> None:
-        if not isinstance(st, dict):
+    def load_state(self, state: dict) -> None:
+        if not isinstance(state, dict):
             return
-        self.bar_count = int(st.get("bar_count", 0))
-        self.prev_gold_w = float(st.get("prev_gold_w", 0.0))
-        for k, v in (st.get("prev_cta_w") or {}).items():
-            if k in self.prev_cta_w:
-                self.prev_cta_w[k] = float(v)
-        for k, v in (st.get("flush_hold_left") or {}).items():
-            if k in self.flush_hold_left:
-                self.flush_hold_left[k] = int(v)
-        for k, v in (st.get("flush_active_w") or {}).items():
-            if k in self.flush_active_w:
-                self.flush_active_w[k] = float(v)
+
+        def finite(value: object, default: float = 0.0) -> float:
+            try:
+                result = float(value)
+                return result if math.isfinite(result) else default
+            except (TypeError, ValueError, OverflowError):
+                return default
+
+        try:
+            self.bar_count = max(0, int(state.get("bar_count", 0)))
+        except (TypeError, ValueError, OverflowError):
+            self.bar_count = 0
+        self.prev_gold_w = min(1.0, max(0.0, finite(state.get("prev_gold_w", 0.0))))
+        for symbol, value in (state.get("prev_cta_w") or {}).items():
+            if symbol in self.prev_cta_w:
+                self.prev_cta_w[symbol] = max(-self.max_total_leverage, min(self.max_total_leverage, finite(value)))
+        for symbol, value in (state.get("flush_active_w") or {}).items():
+            if symbol in self.flush_active_w:
+                self.flush_active_w[symbol] = max(-self.max_total_leverage, min(self.max_total_leverage, finite(value)))
+        for symbol, value in (state.get("flush_hold_left") or {}).items():
+            if symbol in self.flush_hold_left:
+                try:
+                    self.flush_hold_left[symbol] = max(0, min(24, int(value)))
+                except (TypeError, ValueError, OverflowError):
+                    self.flush_hold_left[symbol] = 0
+        for symbol, value in (state.get("flush_entry_px") or {}).items():
+            if symbol in self.flush_entry_px:
+                price = finite(value)
+                self.flush_entry_px[symbol] = price if price > 0.0 else 0.0
+        for symbol, value in (state.get("flush_cooldown_left") or {}).items():
+            if symbol in self.flush_cooldown_left:
+                try:
+                    self.flush_cooldown_left[symbol] = max(0, min(12, int(value)))
+                except (TypeError, ValueError, OverflowError):
+                    self.flush_cooldown_left[symbol] = 0
+
+        self.ema_state = {}
+        for symbol, values in (state.get("ema_state") or {}).items():
+            if symbol not in self.CRYPTO_9 + [self.GOLD_SYM] or not isinstance(values, dict):
+                continue
+            clean: Dict[int, float] = {}
+            for span in self.EMA_SPANS:
+                value = values.get(span, values.get(str(span)))
+                number = finite(value, float("nan"))
+                if math.isfinite(number) and number > 0.0:
+                    clean[span] = number
+            if len(clean) == len(self.EMA_SPANS):
+                self.ema_state[symbol] = clean
+
+        for attribute in ("last_bar_ts_ms", "last_daily_ts_ms"):
+            value = state.get(attribute)
+            try:
+                setattr(self, attribute, None if value is None else int(value))
+            except (TypeError, ValueError, OverflowError):
+                setattr(self, attribute, None)
+        raw = state.get("last_raw_comb") or {}
+        for symbol in self.last_raw_comb:
+            self.last_raw_comb[symbol] = finite(raw.get(symbol, 0.0))
+        targets = state.get("last_target_weights") or {}
+        for symbol in self._last_target_weights:
+            self._last_target_weights[symbol] = finite(targets.get(symbol, 0.0))
+        self._last_target_weights[self.GOLD_SYM] = max(0.0, self._last_target_weights[self.GOLD_SYM])

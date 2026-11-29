@@ -311,16 +311,16 @@ def _ver_tuple(v: str) -> Tuple[int, ...]:
     return tuple(nums[:4]) if nums else (0, 0, 0)
 
 
-MIN_ENGINE_VERSION = (14, 0, 0)
+MIN_ENGINE_VERSION = (14, 1, 0)
 
 
 def load_ota_status() -> Dict:
     default_st = {
         "ota_enabled": True,
-        "current_version": "14.0.0",
-        "brain_generation": 14,
+        "current_version": "14.1.0",
+        "brain_generation": 22,
         "last_check_time": "等待首次联网检查",
-        "last_upgrade_time": "V14.0 铁三角正交全天候版",
+        "last_upgrade_time": "V14.1 铁三角红队全加固版",
         "active_mirror": "",
         "online": False,
         "updated_files_last_run": [],
@@ -481,8 +481,8 @@ def main() -> None:
     ap.add_argument("--ota-sync", action="store_true", help="Check and apply cloud OTA updates if online")
     ap.add_argument("--force", action="store_true", help="Force immediate OTA check ignoring interval")
     ap.add_argument("--build-manifest", metavar="OUT_PATH", help="Build signed ota_manifest.json for cloud release")
-    ap.add_argument("--version", default="5.5.0")
-    ap.add_argument("--brain-gen", type=int, default=2)
+    ap.add_argument("--version", default="14.1.0")
+    ap.add_argument("--brain-gen", type=int, default=22)
     args = ap.parse_args()
 
     if args.build_manifest:

@@ -1,7 +1,7 @@
 {
-  "version": "14.0.1",
-  "brain_generation": 21,
-  "published_at_utc": "2026-11-29T00:24:54Z",
+  "version": "14.1.0",
+  "brain_generation": 22,
+  "published_at_utc": "2026-11-29T01:04:43Z",
   "files": {
     "models/quant_alpha_edge.npz": {
       "sha256": "a89c41021b04dc71a498ee430590c797aca0a3cd7455c962c7ab754cc2614b29",
@@ -36,36 +36,36 @@
       "size": 338
     },
     "intel_vault/quant_strategy_signals.json": {
-      "sha256": "1c546fea29cc6dd52b1890399714212134a789e0920e4b58b391ae01a27c7e16",
-      "size": 1842
+      "sha256": "b2d4867f4f760ee2fd7333b15ca3424f3874389acce8867f999552a0735d5306",
+      "size": 1871
     },
     "intel_vault/omni_harvest_latest.json": {
-      "sha256": "cccf4f3576ece49edb23d4c650d76d0cb91c4697928e2c04981c9626b23cdafd",
-      "size": 350190
+      "sha256": "77732f6899a5ce33eea9be1aae87a881f1a15f51dd971d5f06cdd82eb0762eb4",
+      "size": 477717
     },
     "models/V14_24MONTH_INSTITUTIONAL_AUDIT.json": {
       "sha256": "c2d2a8d55156fb78125c370eb87c6a0d7e5319ab42f1edb46ae0b253c2228344",
       "size": 8175
     },
     "deepquant_self_evolver.py": {
-      "sha256": "1b9a2671eb3b270f944be9b59ce3a049828d792ec1880deaec95de9551e83afc",
-      "size": 23158
+      "sha256": "e3e9e10d1a5a3e80afea1a3f016c9b6049a8616a10c3f8ec1c1d2bdfdccf815b",
+      "size": 23160
     },
     "v14_all_weather_cta_engine.py": {
-      "sha256": "7f3a81c7f6405493a0888c6f0071f0bdb94bd4a6c72085b69ea5f4f8b222867e",
-      "size": 11919
+      "sha256": "5687b9c1df1bbee2a129d6afc75cb8c09d1a78a04d13a0c8a28a75ddcc737c91",
+      "size": 23856
     },
     "institutional_v6_engine.py": {
       "sha256": "6ec2507983b8c251eb9895e8038620b32debf4a13248fdda099cccfd97b0fb29",
       "size": 32424
     },
     "r15_pure_stdlib_trader.py": {
-      "sha256": "75c6b41be92f65079a20aa689dd9257fe1dd11241566f7ef66acd26bdc3024aa",
-      "size": 121434
+      "sha256": "434352095062243ed63da66f2ba8112d9f4a068c8a0b9589c5c1e4e051fc215d",
+      "size": 131838
     },
     "deepquant_studio_app.py": {
-      "sha256": "0c670587559fd0f12d06673104bda48b4c854e266f2e3f7a90b194efc9be863a",
-      "size": 73262
+      "sha256": "bade9217b9333876fe9e7ccc1bf0f4e44b9a109e9b34cc81b596b0160374accf",
+      "size": 78966
     }
   }
 }

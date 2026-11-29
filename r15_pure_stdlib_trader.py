@@ -968,7 +968,8 @@ def fetch_markets_closed_only() -> Tuple[Dict[str, Dict], Dict]:
                             pass
                     out[sym] = {
                         "bid1": b1, "ask1": a1, "lot_rmb": min_rmb,
-                        "latest_ts": rows_clean[-1][0],
+                        "latest_ts": int(rows_clean[-1][0]),
+                        "ts": [int(r[0]) for r in rows_clean],
                         "o": [r[1] for r in rows_clean], "h": [r[2] for r in rows_clean],
                         "l": [r[3] for r in rows_clean], "c": [r[4] for r in rows_clean],
                         "v": [r[5] for r in rows_clean],
@@ -1203,8 +1204,53 @@ class OKXv5ChameleonClient:
         except Exception:
             return False
 
+    def get_live_position_units(self, sym: str, side: str, ref_px: float = 0.0) -> float:
+        """[P0-6] 实盘回滚与减仓后重查交易所真实残余仓位，确认彻底归零前绝不盲删本地风控记录！"""
+        if not self.is_exchange_active:
+            return 0.0
+        try:
+            if side == "LONG":
+                ccy = sym.split("-")[0]
+                r = self._request("GET", f"/api/v5/account/balance?ccy={ccy}")
+                dets = ((r.get("data") or [{}])[0]).get("details", [])
+                if dets:
+                    cb = float(dets[0].get("cashBal") or dets[0].get("availBal") or 0.0)
+                    eq_u = float(dets[0].get("eqUsd") or (cb * ref_px))
+                    return cb if eq_u >= 4.80 else 0.0
+                return 0.0
+            swap_id = f"{sym}-SWAP"
+            self.load_rules()
+            _, _, _, ct_val = self.swap_rules.get(swap_id, (0.01, 0.01, 0.01, 0.01))
+            plist = self._request("GET", f"/api/v5/account/positions?instId={swap_id}").get("data", [])
+            for p_it in plist:
+                psz = abs(float(p_it.get("pos") or 0.0))
+                if psz > 0:
+                    return psz * ct_val
+        except Exception as e:
+            self.api_errors.append(f"POS_VERIFY_ERR[{sym}]: {e}")
+            return -1.0  # 查询异常返回负数代表未能确认归零，触发保守保留！
+        return 0.0
+
+    def fetch_emergency_mark_quote(self, sym: str, side: str) -> Optional[Tuple[float, float]]:
+        """[P0-7] 当主行情字典偶发缺失某持仓币种时，单独直拉该币种实时盘口/标记价，严禁持仓静默跳过风控！"""
+        inst = sym if side == "LONG" else f"{sym}-SWAP"
+        for host in (self.base_url, "https://www.okx.com", "https://aws.okx.com"):
+            try:
+                rj = json.loads(http_get(f"{host}/api/v5/market/ticker?instId={inst}", timeout=3.5).decode("utf-8", "ignore"))
+                d0 = (rj.get("data") or [{}])[0]
+                lp = float(d0.get("last") or 0.0)
+                b1 = float(d0.get("bidPx") or lp)
+                a1 = float(d0.get("askPx") or lp)
+                if b1 > 0 and a1 > 0:
+                    return b1, a1
+            except Exception:
+                continue
+        return None
+
     def open_position_maker_twap(self, sym: str, side: str, usdt_amt: float, bid1: float, ask1: float, p_micro: float, entry_offset_pct: float = 0.0020, notional_mult: float = 1.0) -> Tuple[bool, str, float, float, float]:
-        """支持大资金 Micro-TWAP 分片被动挂单 + Avellaneda-Stoikov 动态深水偏移 + CPPI 利润安全垫凸性乘数"""
+        """支持大资金 Micro-TWAP 分片被动挂单 + [P1-10] XAUT 实物黄金硬禁空锁"""
+        if sym == "XAUT-USDT" and side == "SHORT":
+            return False, "XAUT实物黄金硬风控锁：禁止开立永续空单", ask1, 0.0, 0.0
         eff_mult = 1.0 if side == "LONG" else max(1.0, min(1.68, float(notional_mult)))
         target_notional_u = usdt_amt * eff_mult
         if not self.is_exchange_active:
@@ -1449,6 +1495,13 @@ def _autonomous_bootstrap_and_ota() -> None:
     sd = Path("/sdcard/deepquant")
     studio_changed = False
     if sd.is_dir():
+        sd_flag = sd / "restart_studio.flag"
+        if sd_flag.is_file():
+            try:
+                sd_flag.unlink(missing_ok=True)
+            except Exception:
+                pass
+            studio_changed = True
         for rel in (
             "deepquant_self_evolver.py",
             "v14_all_weather_cta_engine.py",
@@ -1490,6 +1543,12 @@ def _autonomous_bootstrap_and_ota() -> None:
         pass
 
 
+REBALANCE_DEVIATION_THRESHOLD = 0.35
+CRYPTO_CATASTROPHIC_SL_GAP = 0.070
+GOLD_CATASTROPHIC_SL_GAP = 0.040
+PAPER_EARN_APY = 0.035
+
+
 def rebalance_v14_tri_core_portfolio(
     state: Dict,
     okx: OKXv5ChameleonClient,
@@ -1508,16 +1567,16 @@ def rebalance_v14_tri_core_portfolio(
     sig_map: Dict[str, Dict],
     signals: List[Dict],
     actions: List[str],
-) -> str:
+) -> Tuple[str, bool]:
     """
-    DeepQuant V14.0 铁三角正交全天候主引擎（100% 接管统一单账本 `state["positions"]`）：
-    1. 彻底剔除 24M 证伪的短周期反转与旧高频磨损，由通过 16,969 小时 (7/8 正季度, Sharpe 2.27) 真对齐大考的
-       `DeepQuantV14TriCoreEngine` (K1 实物黄金趋势 + K2 双向极端清算插针反抽 + K3 三尺度共振相关性去重 CTA) 驱动；
-    2. 严格按完结 1H K 线毫秒时间戳 `latest_ts` 单步推进状态机 (与 24M 回测 100% 零偏差同构)，
-       同时当用户新充钱/提现导致资金变动 >= 8% 时即时重算资金体量自适应配仓 (`¥400 -> ¥3,000 -> ¥100万`)；
-    3. 每笔实盘仓位均挂载服务端原生 Mark 灾难硬止损单 + 三单原子生死栓 + 6 维黑天鹅自动逃生哨兵！
+    DeepQuant V14.1 铁三角正交全天候主引擎（Codex 红队 P0/P1 全加固版）：
+    1. [P0-3] 10 币共同完结时间戳 (`common_ts`) 严格内连接对齐并透传 `bar_ts_ms`；
+    2. [P0-6] 止损挂单失败回滚后强制重查交易所真实持仓，未确认归零绝不删除本地记录并持续追补止损/平仓；
+    3. [P0-7] 持仓币种若缺主行情立即直拉独立应急报价执行风控，严禁静默跳过；
+    4. [P1-2] 调仓减仓遵循防保护空窗顺序（空单 reduceOnly 先成交再撤旧止损，残余仓位自动补挂止损）；
+    5. [P1-3/P1-9/P1-10] 加密 7.0% / 黄金 4.0% 最优防震止损 + XAUT 硬禁空 + 净值回落每轮即时重算敞口上限！
+    返回: (status_summary, missing_held_quotes)
     """
-    # 自动安全清退任何旧版 xs_neutral_book 遗留记录
     old_xs = state.pop("xs_neutral_book", None)
     if isinstance(old_xs, dict):
         for sx_old, lg_old in (old_xs.get("legs") or {}).items():
@@ -1539,26 +1598,81 @@ def rebalance_v14_tri_core_portfolio(
         "target_weights": {},
     })
     positions: Dict[str, Dict] = state.setdefault("positions", {})
+    missing_held_quotes = False
 
-    # 1. 每 3 分钟高频巡检：6 维 AI 全自动黑天鹅逃生哨兵 + 服务端硬止损触发保护
+    # 1. 每 3 分钟高频巡检：[P0-6] 未保护残余仓位追补 + [P0-7] 缺行情持仓应急补拉 + 6 维黑天鹅逃生哨兵
     for sym in list(positions.keys()):
-        if sym not in mkts:
-            continue
         pos = positions[sym]
         side = pos["side"]
         ep = float(pos["entry_price"])
         sl_px = float(pos["sl_price"])
-        b1, a1 = mkts[sym]["bid1"], mkts[sym]["ask1"]
+
+        if sym in mkts:
+            b1, a1 = mkts[sym]["bid1"], mkts[sym]["ask1"]
+            plumb_cur = mkts[sym]["plumb"]
+        else:
+            em_q = okx.fetch_emergency_mark_quote(sym, side)
+            if em_q is None:
+                missing_held_quotes = True
+                okx.api_errors.append(f"MISSING_HELD_QUOTE[{sym}]")
+                actions.append(f"⚠️ [缺行情告警] 持仓 [{sym}] 实时行情拉取失败，看门狗已标记告警(交易所原生止损仍在守护)！")
+                continue
+            b1, a1 = em_q
+            plumb_cur = {"taker_imb": 0.0, "funding_ann_pct": 0.0}
+
+        # [P0-6] 若上轮存在未挂上服务端止损的残余仓位，优先补挂止损或紧急清零并核验
+        if okx.is_exchange_active and (not pos.get("sl_algo_id") or pos.get("needs_urgent_sl_or_flatten")):
+            live_u = okx.get_live_position_units(sym, side, b1)
+            if live_u == 0.0:
+                state["cash_rmb"] = round(float(state.get("cash_rmb", 0.0)) + float(pos.get("margin_rmb", 0.0)), 2)
+                del positions[sym]
+                actions.append(f"✅ [回滚核验完成] [{sym}] 交易所确认残余仓位已归零，解除追踪。")
+                continue
+            if live_u > 0:
+                pos["units"] = round(live_u, 6)
+            aid_retry = okx.place_server_sl(sym, side, float(pos["units"]), sl_px)
+            if aid_retry:
+                pos["sl_algo_id"] = aid_retry
+                pos.pop("needs_urgent_sl_or_flatten", None)
+                actions.append(f"🛡️ [止损追补成功] [{sym}] 已补挂服务端原生止损单 #{aid_retry}")
+            else:
+                okx.close_position_live(sym, side, float(pos["units"]), b1, a1, urgent=True)
+                rem_after = okx.get_live_position_units(sym, side, b1)
+                if rem_after == 0.0:
+                    pr_f = (b1 / ep - 1.0) if side == "LONG" else (1.0 - a1 / ep)
+                    state["cash_rmb"] = round(float(state.get("cash_rmb", 0.0)) + float(pos["margin_rmb"]) * (1.0 + pr_f - 0.0006), 2)
+                    del positions[sym]
+                    actions.append(f"🚨 [紧急回滚清零确认] [{sym}] 无止损残余仓位已确认平仓归零！")
+                else:
+                    if rem_after > 0:
+                        pos["units"] = round(rem_after, 6)
+                    pos["needs_urgent_sl_or_flatten"] = True
+                    actions.append(f"🚨 [回滚未归零锁定] [{sym}] 仍有残余 {pos['units']}，保留账本下轮继续强平！")
+                continue
+
         mark_px = b1 if side == "LONG" else a1
         auto_evac, evac_reason = check_autonomous_emergency_evacuation(
-            sym, side, b1, a1, mkts[sym]["plumb"], macro_guard, day_dd, cross_asset_panic
+            sym, side, b1, a1, plumb_cur, macro_guard, day_dd, cross_asset_panic
         )
         hit_sl = (mark_px <= sl_px) if side == "LONG" else (mark_px >= sl_px)
         if auto_evac or hit_sl:
             if auto_evac:
                 state["circuit_breaker_until_ts"] = max(float(state.get("circuit_breaker_until_ts", 0.0)), now_ts + 28800.0)
-            okx.cancel_server_sl(sym, side, str(pos.get("sl_algo_id", "")))
-            _, exec_px = okx.close_position_live(sym, side, float(pos["units"]), b1, a1, urgent=True)
+            if side == "LONG":
+                okx.cancel_server_sl(sym, side, str(pos.get("sl_algo_id", "")))
+                _, exec_px = okx.close_position_live(sym, side, float(pos["units"]), b1, a1, urgent=True)
+            else:
+                # 空单 reduceOnly 可先平仓成交再撤旧止损，杜绝撤单与平仓之间的裸奔空窗
+                _, exec_px = okx.close_position_live(sym, side, float(pos["units"]), b1, a1, urgent=True)
+                okx.cancel_server_sl(sym, side, str(pos.get("sl_algo_id", "")))
+            rem_chk = okx.get_live_position_units(sym, side, exec_px) if okx.is_exchange_active else 0.0
+            if rem_chk != 0.0:
+                if rem_chk > 0:
+                    pos["units"] = round(rem_chk, 6)
+                pos["sl_algo_id"] = okx.place_server_sl(sym, side, float(pos["units"]), sl_px)
+                pos["needs_urgent_sl_or_flatten"] = not bool(pos["sl_algo_id"])
+                actions.append(f"⚠️ [{sym}] 紧急平仓后交易所仍有残余仓位，已保留账本继续追平！")
+                continue
             real_pnl = (exec_px / ep - 1.0) if side == "LONG" else (1.0 - exec_px / ep)
             net_rmb = round(float(pos["margin_rmb"]) * (1.0 + real_pnl - 0.0006), 2)
             diff = round(net_rmb - float(pos.get("orig_cost_rmb", pos["margin_rmb"])), 2)
@@ -1573,53 +1687,69 @@ def rebalance_v14_tri_core_portfolio(
             del positions[sym]
             state["idle_since_ts"] = now_ts
 
-    # 2. 按最新已完结 1H K 线推进 V14 铁三角正交引擎 (严格每新完结 K 线步进 1 次，充提变动即时重映射档位)
-    # 注：BTC-USDT-SWAP 0.01张最小面值约 $5.95~$6.40，min_order_usdt 设为 6.8 留足安全余量防拒单！
+    # 2. [P0-3] 严格 10 币共同完结 1H 时间戳内连接对齐 (`common_ts`) + `bar_ts_ms` 透传
     eng = DeepQuantV14TriCoreEngine(max_total_leverage=1.0, min_order_usdt=6.8)
     eng.load_state(v14_book.get("engine_state") or {})
 
+    all_10_syms = list(eng.CRYPTO_9) + [eng.GOLD_SYM]
+    valid_ts_syms = [s_k for s_k in all_10_syms if s_k in mkts and len(mkts[s_k].get("c", [])) >= 721 and len(mkts[s_k].get("ts", [])) == len(mkts[s_k]["c"])]
     ohlc_pack: Dict[str, Dict[str, List[float]]] = {}
-    for sym_k, m_k in mkts.items():
-        if len(m_k.get("c", [])) >= 721:
-            ohlc_pack[sym_k] = {
-                "open": m_k["o"][-760:], "high": m_k["h"][-760:],
-                "low": m_k["l"][-760:], "close": m_k["c"][-760:],
-            }
+    common_bar_ts = 0
+    if len(valid_ts_syms) == len(all_10_syms):
+        common_ts_list = sorted(set.intersection(*(set(mkts[s_k]["ts"]) for s_k in all_10_syms)))[-780:]
+        if len(common_ts_list) >= 721:
+            common_bar_ts = int(common_ts_list[-1])
+            for s_k in all_10_syms:
+                m_k = mkts[s_k]
+                idx_map = {t_v: i_v for i_v, t_v in enumerate(m_k["ts"])}
+                ix = [idx_map[t_v] for t_v in common_ts_list]
+                ohlc_pack[s_k] = {
+                    "ts": common_ts_list,
+                    "open": [m_k["o"][i_v] for i_v in ix],
+                    "high": [m_k["h"][i_v] for i_v in ix],
+                    "low": [m_k["l"][i_v] for i_v in ix],
+                    "close": [m_k["c"][i_v] for i_v in ix],
+                }
 
     account_usdt = max(10.0, tradable_eq / USD_CNY_RATE)
-    btc_bar_ts = int((mkts.get("BTC-USDT") or {}).get("latest_ts") or 0)
     prev_bar_ts = int(v14_book.get("last_closed_bar_ts") or 0)
     prev_acct_u = float(v14_book.get("last_account_usdt") or 0.0)
-    cap_changed = prev_acct_u <= 0 or abs(account_usdt - prev_acct_u) / max(prev_acct_u, 1.0) >= 0.08
+    # [P1-9] 账户净值哪怕微幅回落 (>=0.3%) 也每轮即时重算敞口上限，入金则 >=8% 触发无感升档
+    equity_decreased = prev_acct_u > 0 and account_usdt < prev_acct_u * 0.997
+    cap_changed = prev_acct_u <= 0 or equity_decreased or abs(account_usdt - prev_acct_u) / max(prev_acct_u, 1.0) >= 0.08
 
-    if len(ohlc_pack) >= 5 and (btc_bar_ts != prev_bar_ts or not v14_book.get("target_weights")):
-        target_w = eng.compute_target_weights(ohlc_pack, account_usdt=account_usdt, rebalance_daily=True)
-        # 保存未稀疏化前的三核组合原始权重以便充提变档即时重映射
+    if len(ohlc_pack) == len(all_10_syms) and common_bar_ts > 0 and (common_bar_ts > prev_bar_ts or not v14_book.get("target_weights")):
+        co_vars = eng.compute_target_weights.__code__.co_varnames
+        if "bar_ts_ms" in co_vars:
+            target_w = eng.compute_target_weights(ohlc_pack, account_usdt=account_usdt, rebalance_daily=True, bar_ts_ms=common_bar_ts)
+        else:
+            target_w = eng.compute_target_weights(ohlc_pack, account_usdt=account_usdt, rebalance_daily=True)
         f_gross = sum(abs(v) for v in eng.flush_active_w.values())
         f_scale = min(1.0, 0.60 / f_gross) if f_gross > 1e-9 else 1.0
-        raw_comb = {eng.GOLD_SYM: 0.78 * eng.prev_gold_w}
+        raw_comb = {eng.GOLD_SYM: max(0.0, 0.78 * eng.prev_gold_w)}
         for s_c in eng.CRYPTO_9:
             raw_comb[s_c] = 0.85 * (eng.flush_active_w.get(s_c, 0.0) * f_scale) + 0.78 * eng.prev_cta_w.get(s_c, 0.0)
         tot_g = sum(abs(v) for v in raw_comb.values())
         if tot_g > eng.max_total_leverage:
             raw_comb = {s_c: v * (eng.max_total_leverage / tot_g) for s_c, v in raw_comb.items()}
         v14_book["engine_state"] = eng.dump_state()
-        v14_book["raw_comb_weights"] = {k: round(v, 5) for k, v in raw_comb.items()}
-        v14_book["target_weights"] = {k: round(v, 5) for k, v in target_w.items()}
-        v14_book["last_closed_bar_ts"] = btc_bar_ts
+        v14_book["raw_comb_weights"] = dict(raw_comb)
+        v14_book["target_weights"] = {k: round(v, 6) for k, v in target_w.items()}
+        v14_book["last_closed_bar_ts"] = common_bar_ts
         v14_book["last_account_usdt"] = round(account_usdt, 2)
     elif cap_changed and v14_book.get("raw_comb_weights"):
         remapped = eng._adapt_to_capital(dict(v14_book["raw_comb_weights"]), account_usdt)
-        v14_book["target_weights"] = {k: round(v, 5) for k, v in remapped.items()}
+        v14_book["target_weights"] = {k: round(v, 6) for k, v in remapped.items()}
         v14_book["last_account_usdt"] = round(account_usdt, 2)
 
     target_w = dict(v14_book.get("target_weights") or {})
+    # [P1-10] 黄金禁空双重保险锁
+    if target_w.get("XAUT-USDT", 0.0) < 0.0:
+        target_w["XAUT-USDT"] = 0.0
     st_dump = v14_book.get("engine_state") or {}
     fl_map = st_dump.get("flush_active_w") or {}
-    cta_map = st_dump.get("prev_cta_w") or {}
     gw_val = float(st_dump.get("prev_gold_w") or 0.0)
 
-    # 同步刷新前端可视化雷达表的 V14 信号标签，确保 UI 与实盘引擎 100% 一致
     for s_item in signals:
         sy = s_item["sym"]
         tw_s = float(target_w.get(sy, 0.0))
@@ -1644,9 +1774,9 @@ def rebalance_v14_tri_core_portfolio(
 
     tier_tag = "T0试水精锐档(<¥1000黄金+单龙头)" if account_usdt < 140.0 else ("T2专机双核档" if account_usdt < 450.0 else "T3全10币铁三角母舰")
     if in_breaker or manual_paused or macro_guard.get("depeg_emergency") or standby_yield_to_primary or not target_w:
-        return f"{tier_tag} | 在线{len(positions)}仓(保护值守中)"
+        return f"{tier_tag} | 在线{len(positions)}仓(保护值守中)", missing_held_quotes
 
-    # 3. 低换手死区平滑调仓：先平掉退出、反向或权重偏离 >= 32% 的旧仓位回收现金
+    # 3. [P1-2] 低换手平滑调仓 (偏离阈值统一为 REBALANCE_DEVIATION_THRESHOLD = 0.35 + 防撤止损裸奔空窗)
     for sym_p in list(positions.keys()):
         if sym_p not in mkts:
             continue
@@ -1655,10 +1785,30 @@ def rebalance_v14_tri_core_portfolio(
         want_side = "LONG" if tw > 0.01 else ("SHORT" if tw < -0.01 else "FLAT")
         want_rmb = abs(tw) * tradable_eq
         cur_rmb = float(pos["margin_rmb"])
-        if want_side != pos["side"] or want_rmb < 38.0 or abs(want_rmb - cur_rmb) / max(cur_rmb, 1.0) >= 0.35:
+        if want_side != pos["side"] or want_rmb < 38.0 or abs(want_rmb - cur_rmb) / max(cur_rmb, 1.0) >= REBALANCE_DEVIATION_THRESHOLD:
             b1, a1 = mkts[sym_p]["bid1"], mkts[sym_p]["ask1"]
-            okx.cancel_server_sl(sym_p, pos["side"], str(pos.get("sl_algo_id", "")))
-            _, ex_px = okx.close_position_live(sym_p, pos["side"], float(pos["units"]), b1, a1, urgent=False)
+            if pos["side"] == "SHORT":
+                # 空单 reduceOnly 不受条件止损单冻结限制：先成交平仓，确认后再撤旧服务端止损，0毫秒裸奔空窗！
+                _, ex_px = okx.close_position_live(sym_p, pos["side"], float(pos["units"]), b1, a1, urgent=False)
+                rem_u = okx.get_live_position_units(sym_p, pos["side"], ex_px) if okx.is_exchange_active else 0.0
+                if rem_u == 0.0:
+                    okx.cancel_server_sl(sym_p, pos["side"], str(pos.get("sl_algo_id", "")))
+                else:
+                    if rem_u > 0:
+                        pos["units"] = round(rem_u, 6)
+                        okx.cancel_server_sl(sym_p, pos["side"], str(pos.get("sl_algo_id", "")))
+                        pos["sl_algo_id"] = okx.place_server_sl(sym_p, pos["side"], float(pos["units"]), float(pos["sl_price"]))
+                    continue
+            else:
+                okx.cancel_server_sl(sym_p, pos["side"], str(pos.get("sl_algo_id", "")))
+                _, ex_px = okx.close_position_live(sym_p, pos["side"], float(pos["units"]), b1, a1, urgent=True)
+                rem_u = okx.get_live_position_units(sym_p, pos["side"], ex_px) if okx.is_exchange_active else 0.0
+                if rem_u != 0.0:
+                    if rem_u > 0:
+                        pos["units"] = round(rem_u, 6)
+                    pos["sl_algo_id"] = okx.place_server_sl(sym_p, pos["side"], float(pos["units"]), float(pos["sl_price"]))
+                    pos["needs_urgent_sl_or_flatten"] = not bool(pos["sl_algo_id"])
+                    continue
             ep = float(pos["entry_price"])
             pr = (ex_px / ep - 1.0) if pos["side"] == "LONG" else (1.0 - ex_px / ep)
             net_r = round(cur_rmb * (1.0 + pr - 0.0005), 2)
@@ -1673,10 +1823,12 @@ def rebalance_v14_tri_core_portfolio(
             del positions[sym_p]
             state["idle_since_ts"] = now_ts
 
-    # 4. 按权重从高到低建仓并强制挂载服务端 5.2% 灾难保护止损单 + 三单原子回滚
+    # 4. 按权重建仓并强制挂载 [P1-3] 最优消融止损档位 (加密 7.0% / 黄金 4.0%) + [P0-6] 查验归零原子回滚
     ranked_targets = sorted(target_w.items(), key=lambda kv: abs(kv[1]), reverse=True)
     for sym_t, tw in ranked_targets:
         if abs(tw) < 0.015 or sym_t in positions or sym_t not in mkts:
+            continue
+        if sym_t == "XAUT-USDT" and tw < 0:
             continue
         if okx.is_exchange_active and (sym_t in real_coins or sym_t in real_swaps or sym_t in okx.active_pending_syms):
             continue
@@ -1706,17 +1858,34 @@ def rebalance_v14_tri_core_portfolio(
             actions.append(f"🛡️ [{sym_t}] {msg_o}")
             continue
         used_rmb = round(min(alloc_t, used_u * USD_CNY_RATE), 2) if okx.is_exchange_active else alloc_t
-        sl_gap = 0.036 if sym_t == "XAUT-USDT" else 0.052
+        sl_gap = GOLD_CATASTROPHIC_SL_GAP if sym_t == "XAUT-USDT" else CRYPTO_CATASTROPHIC_SL_GAP
         sl_px = round(fill_px * (1.0 - sl_gap) if side_t == "LONG" else fill_px * (1.0 + sl_gap), 6)
         algo_id = okx.place_server_sl(sym_t, side_t, fill_u, sl_px)
-        if okx.is_exchange_active and not algo_id:
-            okx.close_position_live(sym_t, side_t, fill_u, b1, a1, urgent=True)
-            actions.append(f"🚨 [三单原子生死栓触发] [{sym_t}] 服务端止损单未同步成功，已 0 延迟紧急平仓回滚！")
-            continue
 
         sg_row = sig_map.get(sym_t) or {}
         pod_t = sg_row.get("pod", "V14_TRICORE")
         lbl_t = sg_row.get("label", f"🛸V14铁三角({side_t})")
+
+        if okx.is_exchange_active and not algo_id:
+            okx.close_position_live(sym_t, side_t, fill_u, b1, a1, urgent=True)
+            rem_verify = okx.get_live_position_units(sym_t, side_t, fill_px)
+            if rem_verify == 0.0:
+                actions.append(f"🚨 [三单原子生死栓触发] [{sym_t}] 服务端止损未挂上，已紧急回滚并经交易所核验 100% 归零！")
+                continue
+            # [P0-6] 未确认归零时强制持久化追踪，绝不丢弃裸露仓位记录！
+            eff_rem_u = rem_verify if rem_verify > 0 else fill_u
+            state["cash_rmb"] = round(float(state["cash_rmb"]) - used_rmb, 2)
+            positions[sym_t] = {
+                "side": side_t, "pod": pod_t, "label": f"⚠️待补止损/强平|{lbl_t}",
+                "units": round(eff_rem_u, 6), "entry_price": round(fill_px, 6), "best_price": round(fill_px, 6),
+                "margin_rmb": used_rmb, "notional_rmb": used_rmb, "orig_cost_rmb": used_rmb,
+                "tp1_pct": 0.08, "tp1_lock_frac": 0.30, "tp1_done": False, "realized_part_rmb": 0.0,
+                "sl_price": sl_px, "sl_algo_id": "", "needs_urgent_sl_or_flatten": True,
+                "entry_ts": now_ts, "entry_time": f"{datetime.now():%Y-%m-%d %H:%M:%S}",
+            }
+            actions.append(f"🚨 [三单原子生死栓追捕] [{sym_t}] 回滚后交易所仍存残余 {eff_rem_u:.6f}，已锁入紧急追平队列！")
+            continue
+
         state["cash_rmb"] = round(float(state["cash_rmb"]) - used_rmb, 2)
         positions[sym_t] = {
             "side": side_t, "pod": pod_t, "label": lbl_t,
@@ -1730,7 +1899,7 @@ def rebalance_v14_tri_core_portfolio(
         actions.append(f"{icon} [V14铁三角建仓] [{sym_t} {side_t}] @ {fill_px:.4f} (投入¥{used_rmb:.0f}元 | {lbl_t} | 服务端SL@{sl_px:.4f})")
 
     gross_alloc = sum(float(p["margin_rmb"]) for p in positions.values()) / max(tradable_eq, 1.0)
-    return f"{tier_tag} | 在线{len(positions)}仓(总敞口{gross_alloc*100:.0f}%/余币宝{(1.0-min(1.0,gross_alloc))*100:.0f}%)"
+    return f"{tier_tag} | 在线{len(positions)}仓(总敞口{gross_alloc*100:.0f}%/余币宝{(1.0-min(1.0,gross_alloc))*100:.0f}%)", missing_held_quotes
 
 
 def run_v5_cycle(initial_capital: float) -> None:
@@ -1771,10 +1940,12 @@ def run_v5_cycle(initial_capital: float) -> None:
     for s, m in mkts.items():
         if s != "XAUT-USDT" and m["plumb"]["funding_ann_pct"] > max_fund_ann:
             max_fund_sym, max_fund_ann = s, m["plumb"]["funding_ann_pct"]
-    est_earn_apy = min(0.25, max(0.045, 0.045 + max(0.0, max_fund_ann) * 0.0038))
+    # [P1-4] 纸面余币宝独立使用保守固定 3.5% 年化计息 (与 24M 审计口径 100% 解耦一致，绝不混入合约资金费率！)
+    PAPER_EARN_APY = 0.035
+    est_earn_apy = PAPER_EARN_APY
 
     if not okx.is_exchange_active and float(state.get("earn_subscribed_rmb", 0.0)) > 0 and dt_h > 0:
-        accrued = float(state["earn_subscribed_rmb"]) * (est_earn_apy / (365.0 * 24.0)) * dt_h
+        accrued = float(state["earn_subscribed_rmb"]) * (PAPER_EARN_APY / (365.0 * 24.0)) * dt_h
         state["earn_subscribed_rmb"] = round(float(state["earn_subscribed_rmb"]) + accrued, 4)
         state["earn_cum_interest_rmb"] = round(float(state.get("earn_cum_interest_rmb", 0.0)) + accrued, 4)
 
@@ -2077,7 +2248,7 @@ def run_v5_cycle(initial_capital: float) -> None:
     state["pair_cooldown_until"] = cd_map_active
 
     # V14.0 铁三角正交全天候主引擎：由通过 24 个月 16,969 小时 (7/8 正季度, Sharpe 2.27) 真对齐大考的 K1+K2+K3 铁三角统一执掌全账户！
-    v14_summary = rebalance_v14_tri_core_portfolio(
+    v14_summary, missing_held_quotes = rebalance_v14_tri_core_portfolio(
         state, okx, mkts, macro_guard, now_ts, tradable_eq, locked_vault,
         in_breaker, manual_paused, standby_yield_to_primary, day_dd, cross_asset_panic,
         real_coins, real_swaps, sig_map, signals, actions
@@ -2093,30 +2264,32 @@ def run_v5_cycle(initial_capital: float) -> None:
         if not okx.is_exchange_active or okx.earn_subscribe(spare / USD_CNY_RATE):
             state["cash_rmb"] = round(float(state["cash_rmb"]) - spare, 2)
             state["earn_subscribed_rmb"] = round(float(state.get("earn_subscribed_rmb", 0.0)) + spare, 2)
-            actions.append(f"🏦 [余币宝活期复利] 闲置 {spare:.1f}元 已转入余币宝按小时计息 (预估年化 {est_earn_apy*100:.1f}%)")
+            actions.append(f"🏦 [余币宝活期复利] 闲置 {spare:.1f}元 已转入余币宝按小时计息 (保守基准年化 {est_earn_apy*100:.1f}%)")
 
     PORTFOLIO_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), "utf-8")
-    # 写入防静默吞错健康看门狗 (NO_SILENT_EXCEPTIONS)
-    all_prot = all(bool(p.get("sl_algo_id")) for p in state["positions"].values())
+    # [P0-7] 写入防静默吞错健康看门狗：严格检查全 10 币行情覆盖、所有持仓实时行情完好且 100% 挂有服务端止损！
+    all_prot = all(bool(p.get("sl_algo_id")) and not bool(p.get("needs_urgent_sl_or_flatten")) for p in state["positions"].values())
+    all_held_have_quotes = (not missing_held_quotes) and all((s_h in mkts) for s_h in state["positions"])
     WATCHDOG_FILE.write_text(json.dumps({
         "updated_at": f"{datetime.now():%Y-%m-%d %H:%M:%S}",
-        "engine_version": "V14.0_TriCore_AllWeather",
+        "engine_version": "V14.1_TriCore_AllWeather_Hardened",
         "node_role": okx.node_role,
         "exchange_mode": okx.mode,
         "markets_online_count": len(mkts),
         "open_positions": len(state["positions"]),
         "v14_tricore_status": v14_summary,
         "all_positions_protected_by_server_sl": all_prot,
+        "all_held_positions_have_quotes": all_held_have_quotes,
         "locked_profit_vault_rmb": locked_vault,
         "api_errors_this_cycle": okx.api_errors[-10:],
-        "healthy": bool(len(mkts) >= 5 and all_prot and len(okx.api_errors) == 0),
+        "healthy": bool(len(mkts) >= 8 and all_prot and all_held_have_quotes and len(okx.api_errors) == 0),
     }, ensure_ascii=False, indent=2), "utf-8")
 
     closed_n, win_n = int(state.get("closed_trades", 0)), int(state.get("win_trades", 0))
     wr_s = f"{win_n}/{closed_n} ({win_n/closed_n*100:.1f}%)" if closed_n > 0 else "待平仓统计"
 
     print("=" * 82, flush=True)
-    print(f"🛸 DeepQuant V14.0 铁三角全天候母舰 [{okx.node_role.upper()}] | {datetime.now():%m-%d %H:%M:%S} | {v14_summary}", flush=True)
+    print(f"🛸 DeepQuant V14.1 铁三角全天候母舰 [{okx.node_role.upper()}] | {datetime.now():%m-%d %H:%M:%S} | {v14_summary}", flush=True)
     print(f"💰 总净值:{eq:.2f}元 (本金:{cum_dep:.0f}元 | 净利:{eq-cum_dep:+.2f}元 | 🔒利润保险箱:{locked_vault:.1f}元 | 当日:{day_dd:+.2f}%/-2%熔断 | 胜率:{wr_s})", flush=True)
     print(f"🏦 现金:{state['cash_rmb']:.1f}元 | 余币宝:{state.get('earn_subscribed_rmb',0):.1f}元 | USDC锚:{macro_guard['usdc_px']:.4f} | BTC宏观锚:{btc_trend_reg:+.2f}", flush=True)
     print("-" * 82, flush=True)

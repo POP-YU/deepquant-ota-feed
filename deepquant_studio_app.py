@@ -102,72 +102,112 @@ def refresh_live_snapshot(force: bool = False) -> Dict:
 
 
 def _get_extended_series_with_cache(sym: str, m_live: Dict, max_bars: int = 1400) -> Dict:
-    """拼接本地严格时间对齐缓存与最新实时完结 K 线，确保 V14 720H 三尺度均线与近期全部 AI 实战买卖点完整呈现！"""
+    """按毫秒完结时间戳 ts 去重融合历史大缓存 + 800H 实时增量缓存 + 实时完结 K 线，确保 10 币严格 common_ts 对齐！"""
+    ts_map: Dict[int, Tuple[float, float, float, float, float]] = {}
     for cname in ("okx_3600h_audit_cache.json", "okx_24month_17520h_cache.json"):
         cache_p = MODEL_DIR / cname
         if cache_p.is_file():
             try:
                 raw = json.loads(cache_p.read_text("utf-8")).get(sym)
-                if raw and len(raw.get("Close", [])) >= 750:
-                    return {
-                        "o": [float(x) for x in raw["Open"][-max_bars:]],
-                        "h": [float(x) for x in raw["High"][-max_bars:]],
-                        "l": [float(x) for x in raw["Low"][-max_bars:]],
-                        "c": [float(x) for x in raw["Close"][-max_bars:]],
-                        "v": [float(x) for x in raw["Volume"][-max_bars:]],
-                    }
+                if raw and len(raw.get("Close", [])) >= 750 and len(raw.get("Ts", [])) == len(raw["Close"]):
+                    ts_l = raw["Ts"][-max_bars:]
+                    o_l, h_l = raw["Open"][-max_bars:], raw["High"][-max_bars:]
+                    l_l, c_l, v_l = raw["Low"][-max_bars:], raw["Close"][-max_bars:], raw["Volume"][-max_bars:]
+                    for i in range(len(ts_l)):
+                        ts_map[int(ts_l[i])] = (float(o_l[i]), float(h_l[i]), float(l_l[i]), float(c_l[i]), float(v_l[i]))
+                    break
             except Exception:
                 pass
-    c800_p = STATE_DIR / "candles_1h_800_cache.json"
-    if c800_p.is_file():
-        try:
-            rows = json.loads(c800_p.read_text("utf-8")).get(sym) or []
-            if len(rows) >= 730:
-                return {
-                    "o": [float(r[1]) for r in rows],
-                    "h": [float(r[2]) for r in rows],
-                    "l": [float(r[3]) for r in rows],
-                    "c": [float(r[4]) for r in rows],
-                    "v": [float(r[5]) for r in rows],
-                }
-        except Exception:
-            pass
+    for c800_p in (STATE_DIR / "candles_1h_800_cache.json", Path("/sdcard/deepquant/state/candles_1h_800_cache.json")):
+        if c800_p.is_file():
+            try:
+                rows = json.loads(c800_p.read_text("utf-8")).get(sym) or []
+                for r in rows:
+                    if len(r) >= 6:
+                        ts_map[int(r[0])] = (float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5]))
+                if rows:
+                    break
+            except Exception:
+                pass
+    if m_live and len(m_live.get("ts", [])) == len(m_live.get("c", [])) and len(m_live.get("c", [])) > 0:
+        v_live = m_live.get("v") or [0.0] * len(m_live["c"])
+        for i, t_v in enumerate(m_live["ts"]):
+            ts_map[int(t_v)] = (
+                float(m_live["o"][i]),
+                float(m_live["h"][i]),
+                float(m_live["l"][i]),
+                float(m_live["c"][i]),
+                float(v_live[i]),
+            )
+    if ts_map:
+        keys = sorted(ts_map.keys())[-max_bars:]
+        return {
+            "ts": keys,
+            "o": [ts_map[k][0] for k in keys],
+            "h": [ts_map[k][1] for k in keys],
+            "l": [ts_map[k][2] for k in keys],
+            "c": [ts_map[k][3] for k in keys],
+            "v": [ts_map[k][4] for k in keys],
+        }
     return m_live
 
 
-def compute_historical_backtest_markers(sym: str, m_in: Dict, btc_in: Optional[Dict]) -> Tuple[Dict, List[Dict]]:
-    """一次性联立全 10 大资产在真实 1H 完结 K 线上按 V14.0 铁三角正交引擎 (K1黄金+K2插针+K3三尺度CTA) 回放全部真实买卖点！"""
+def compute_historical_backtest_markers(
+    sym: str,
+    m_in: Dict,
+    btc_in: Optional[Dict],
+    mkts_all: Optional[Dict[str, Dict]] = None,
+) -> Tuple[Dict, List[Dict]]:
+    """
+    [P1-7] 严格 10 币共同毫秒时间戳 (`common_ts`) 内连接对齐回放 V14.1 铁三角引擎 (K1黄金+K2插针7%止损+K3三尺度CTA)！
+    若历史缓存不足全 10 币或共同对齐长度 <730H，严禁单币或残缺截面伪造 K3 信号，显式返回降级说明。
+    """
     from v14_all_weather_cta_engine import DeepQuantV14TriCoreEngine
 
     all_syms = list(DeepQuantV14TriCoreEngine.CRYPTO_9) + [DeepQuantV14TriCoreEngine.GOLD_SYM]
     panel: Dict[str, Dict] = {}
     for s_k in all_syms:
-        ser = _get_extended_series_with_cache(s_k, m_in if s_k == sym else (btc_in if (s_k == "BTC-USDT" and btc_in) else {}), max_bars=1260)
-        if ser and len(ser.get("c", [])) >= 730:
+        live_hint = (mkts_all or {}).get(s_k) or (m_in if s_k == sym else (btc_in if (s_k == "BTC-USDT" and btc_in) else {}))
+        ser = _get_extended_series_with_cache(s_k, live_hint, max_bars=1260)
+        if ser and len(ser.get("c", [])) >= 730 and len(ser.get("ts", [])) == len(ser["c"]):
             panel[s_k] = ser
 
-    if sym not in panel or len(panel) < 4:
-        m_fb = _get_extended_series_with_cache(sym, m_in, max_bars=680)
+    if sym not in panel or len(panel) < len(all_syms):
+        m_fb = dict(_get_extended_series_with_cache(sym, m_in, max_bars=680) or m_in)
+        m_fb["degraded_notice"] = f"⚠️ 历史完结缓存当前就绪 {len(panel)}/{len(all_syms)} 币，已暂停截面回放标注(防残缺截面失真，实盘引擎不受影响)"
         return m_fb, []
 
-    min_len = min(len(v["c"]) for v in panel.values())
-    if min_len < 730:
-        return panel[sym], []
+    common_ts = sorted(set.intersection(*(set(v["ts"]) for v in panel.values())))
+    if len(common_ts) < 730:
+        m_fb2 = {k_f: panel[sym][k_f][-680:] for k_f in ("ts", "o", "h", "l", "c") if k_f in panel[sym]}
+        m_fb2["degraded_notice"] = f"⚠️ 10币严格对齐完结K线仅 {len(common_ts)} 根(<730H)，待增量缓存补齐后自动显示回放标注"
+        return m_fb2, []
 
-    # 对齐尾部共同长度确保截面 K3 相关性去重 100% 精准激活
-    aligned_p = {
-        s_k: {k_f: v[k_f][-min_len:] for k_f in ("o", "h", "l", "c") if k_f in v}
-        for s_k, v in panel.items()
-    }
+    aligned_p: Dict[str, Dict[str, List[float]]] = {}
+    for s_k, v in panel.items():
+        idx_map = {t_v: i_v for i_v, t_v in enumerate(v["ts"])}
+        ix = [idx_map[t_v] for t_v in common_ts]
+        aligned_p[s_k] = {
+            "ts": common_ts,
+            "o": [v["o"][i_v] for i_v in ix],
+            "h": [v["h"][i_v] for i_v in ix],
+            "l": [v["l"][i_v] for i_v in ix],
+            "c": [v["c"][i_v] for i_v in ix],
+        }
+
+    n_bars = len(common_ts)
     eng = DeepQuantV14TriCoreEngine(max_total_leverage=1.0, min_order_usdt=6.8)
-    view_keep = min(680, min_len)
-    offset_idx = min_len - view_keep
+    has_bar_ts = "bar_ts_ms" in eng.compute_target_weights.__code__.co_varnames
+    view_keep = min(680, n_bars)
+    offset_idx = n_bars - view_keep
     pos_by_sym: Dict[str, Optional[Dict]] = {s_k: None for s_k in aligned_p}
     mks_by_sym: Dict[str, List[Dict]] = {s_k: [] for s_k in aligned_p}
 
-    for idx in range(722, min_len - 1):
+    for idx in range(721, n_bars - 1):
+        sub_ts = common_ts[idx - 721 : idx + 1]
         ohlc_sub = {
             s_k: {
+                "ts": sub_ts,
                 "open": aligned_p[s_k]["o"][idx - 721 : idx + 1],
                 "high": aligned_p[s_k]["h"][idx - 721 : idx + 1],
                 "low": aligned_p[s_k]["l"][idx - 721 : idx + 1],
@@ -175,12 +215,21 @@ def compute_historical_backtest_markers(sym: str, m_in: Dict, btc_in: Optional[D
             }
             for s_k in aligned_p
         }
-        w_map = eng.compute_target_weights(ohlc_sub, account_usdt=2000.0, rebalance_daily=True)
+        if has_bar_ts:
+            w_map = eng.compute_target_weights(ohlc_sub, account_usdt=2000.0, rebalance_daily=True, bar_ts_ms=int(common_ts[idx]))
+        else:
+            w_map = eng.compute_target_weights(ohlc_sub, account_usdt=2000.0, rebalance_daily=True)
+
         for s_k in aligned_p:
             tw = float(w_map.get(s_k, 0.0))
+            if s_k == eng.GOLD_SYM and tw < 0.0:
+                tw = 0.0
             want_side = "LONG" if tw >= 0.015 else ("SHORT" if tw <= -0.015 else "FLAT")
             nxt_open = aligned_p[s_k]["o"][idx + 1]
+            nxt_hi = aligned_p[s_k]["h"][idx + 1]
+            nxt_lo = aligned_p[s_k]["l"][idx + 1]
             cur_p = pos_by_sym[s_k]
+
             if cur_p is not None and want_side != cur_p["side"]:
                 pnl = ((nxt_open / cur_p["ep"] - 1.0) if cur_p["side"] == "LONG" else (1.0 - nxt_open / cur_p["ep"])) * 100.0 - 0.12
                 if idx + 1 >= offset_idx:
@@ -191,8 +240,10 @@ def compute_historical_backtest_markers(sym: str, m_in: Dict, btc_in: Optional[D
                         "text": f"{'★止盈' if pnl >= 0 else '●调仓'} {pnl:+.2f}%",
                     })
                 pos_by_sym[s_k] = None
+
             if pos_by_sym[s_k] is None and want_side in ("LONG", "SHORT"):
-                pos_by_sym[s_k] = {"side": want_side, "ep": nxt_open, "bar": idx + 1}
+                is_k2 = abs(float(eng.flush_active_w.get(s_k, 0.0))) > 1e-6
+                pos_by_sym[s_k] = {"side": want_side, "ep": nxt_open, "bar": idx + 1, "is_k2": is_k2}
                 if idx + 1 >= offset_idx:
                     mks_by_sym[s_k].append({
                         "bar_idx": (idx + 1) - offset_idx,
@@ -201,8 +252,43 @@ def compute_historical_backtest_markers(sym: str, m_in: Dict, btc_in: Optional[D
                         "text": "▲自动买" if want_side == "LONG" else "▼自动空",
                     })
 
+            # 模拟实盘服务端原生灾难硬止损 (加密 7.0% / 实物黄金 4.0%，精确覆盖 K2 盘中防瀑布止损)
+            cur_after = pos_by_sym[s_k]
+            if cur_after is not None:
+                sl_gap = 0.040 if s_k == eng.GOLD_SYM else 0.070
+                ep_a = float(cur_after["ep"])
+                if cur_after["side"] == "LONG" and nxt_lo <= ep_a * (1.0 - sl_gap):
+                    sl_px = ep_a * (1.0 - sl_gap)
+                    sl_pnl = -sl_gap * 100.0 - 0.12
+                    if s_k in eng.flush_hold_left:
+                        eng.flush_hold_left[s_k] = 0
+                        eng.flush_active_w[s_k] = 0.0
+                    if idx + 1 >= offset_idx:
+                        mks_by_sym[s_k].append({
+                            "bar_idx": (idx + 1) - offset_idx,
+                            "type": "EXIT_LOSS",
+                            "price": round(sl_px, 6),
+                            "text": f"🛡️止损 {sl_pnl:+.2f}%",
+                        })
+                    pos_by_sym[s_k] = None
+                elif cur_after["side"] == "SHORT" and nxt_hi >= ep_a * (1.0 + sl_gap):
+                    sl_px = ep_a * (1.0 + sl_gap)
+                    sl_pnl = -sl_gap * 100.0 - 0.12
+                    if s_k in eng.flush_hold_left:
+                        eng.flush_hold_left[s_k] = 0
+                        eng.flush_active_w[s_k] = 0.0
+                    if idx + 1 >= offset_idx:
+                        mks_by_sym[s_k].append({
+                            "bar_idx": (idx + 1) - offset_idx,
+                            "type": "EXIT_LOSS",
+                            "price": round(sl_px, 6),
+                            "text": f"🛡️止损 {sl_pnl:+.2f}%",
+                        })
+                    pos_by_sym[s_k] = None
+
     for s_k in aligned_p:
-        trimmed_s = {k_f: aligned_p[s_k][k_f][-view_keep:] for k_f in ("o", "h", "l", "c")}
+        trimmed_s: Dict[str, object] = {k_f: aligned_p[s_k][k_f][-view_keep:] for k_f in ("ts", "o", "h", "l", "c")}
+        trimmed_s["degraded_notice"] = ""
         _DEMO_TRADES_CACHE[s_k] = {"m": trimmed_s, "markers": mks_by_sym[s_k]}
 
     return _DEMO_TRADES_CACHE[sym]["m"], _DEMO_TRADES_CACHE[sym]["markers"]
@@ -946,8 +1032,11 @@ function drawChart() {
     ctx.save(); ctx.strokeStyle = "rgba(255,255,255,0.28)"; ctx.setLineDash([3, 3]);
     ctx.beginPath(); ctx.moveTo(cx, padT); ctx.lineTo(cx, H - padB); ctx.stroke(); ctx.restore();
   }
+  const alignBadge = ch.degraded_notice
+    ? `<br><span style="color:#f5b841">${ch.degraded_notice}</span>`
+    : `<span style="color:#00d68f">✓ 10币common_ts零错位对齐</span>`;
   document.getElementById("chartLegend").innerHTML = `
-    <b>${sg.name || CUR_SYM} (${CUR_SYM})</b> · 1H 已完结K线(零重绘)<br>
+    <b>${sg.name || CUR_SYM} (${CUR_SYM})</b> · 1H 已完结K线(零重绘) &nbsp; ${alignBadge}<br>
     开: <b>${O[idxShow].toFixed(dec)}</b> 高: <b>${Hi[idxShow].toFixed(dec)}</b> 低: <b>${Lo[idxShow].toFixed(dec)}</b> 收: <b>${C[idxShow].toFixed(dec)}</b><br>
     <span style="color:#f5b841">━ MA72(3日线): ${ma72[idxShow].toFixed(dec)}</span> &nbsp;
     <span style="color:#a855f7">━ MA240(10日牛熊分界): ${ma240[idxShow].toFixed(dec)}</span>
@@ -1110,13 +1199,14 @@ class StudioHandler(BaseHTTPRequestHandler):
             if sym in mkts:
                 m_cur = mkts[sym]
                 if force or sym not in _DEMO_TRADES_CACHE:
-                    ext_m, mks = compute_historical_backtest_markers(sym, m_cur, mkts.get("BTC-USDT"))
+                    ext_m, mks = compute_historical_backtest_markers(sym, m_cur, mkts.get("BTC-USDT"), mkts_all=mkts)
                     _DEMO_TRADES_CACHE[sym] = {"m": ext_m, "markers": mks}
                 pack = _DEMO_TRADES_CACHE[sym]
                 em = pack["m"]
                 chart_data = {
                     "o": em["o"], "h": em["h"], "l": em["l"], "c": em["c"],
                     "markers": pack["markers"],
+                    "degraded_notice": em.get("degraded_notice", ""),
                 }
 
             mp = MODEL_DIR / "quant_alpha_edge.npz"
@@ -1141,8 +1231,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                     except Exception:
                         pass
             self_evolve = {
-                "ota_version": ota_st.get("current_version", "5.5.0"),
-                "brain_gen": ota_st.get("brain_generation", 2),
+                "ota_version": ota_st.get("current_version", "14.1.0"),
+                "brain_gen": ota_st.get("brain_generation", 22),
                 "ota_msg": ota_st.get("message", "手机一连上网自动无感升级最新模型与代码"),
                 "last_check": ota_st.get("last_check_time", "每轮心跳自动检测"),
                 "local_gen": mem_st.get("local_generation", 1),
@@ -1208,8 +1298,19 @@ class StudioHandler(BaseHTTPRequestHandler):
                         side = pos["side"]
                         b1 = mkts[sym_p]["bid1"] if sym_p in mkts else float(pos["entry_price"])
                         a1 = mkts[sym_p]["ask1"] if sym_p in mkts else float(pos["entry_price"])
-                        okx.cancel_server_sl(sym_p, side, str(pos.get("sl_algo_id", "")))
-                        _, exec_px = okx.close_position_live(sym_p, side, float(pos["units"]), b1, a1, urgent=True)
+                        if side == "LONG":
+                            okx.cancel_server_sl(sym_p, side, str(pos.get("sl_algo_id", "")))
+                            _, exec_px = okx.close_position_live(sym_p, side, float(pos["units"]), b1, a1, urgent=True)
+                        else:
+                            _, exec_px = okx.close_position_live(sym_p, side, float(pos["units"]), b1, a1, urgent=True)
+                            okx.cancel_server_sl(sym_p, side, str(pos.get("sl_algo_id", "")))
+                        rem_u = okx.get_live_position_units(sym_p, side, exec_px) if okx.is_exchange_active else 0.0
+                        if rem_u != 0.0:
+                            if rem_u > 0:
+                                pos["units"] = round(rem_u, 6)
+                            pos["sl_algo_id"] = okx.place_server_sl(sym_p, side, float(pos["units"]), float(pos["sl_price"]))
+                            pos["needs_urgent_sl_or_flatten"] = not bool(pos["sl_algo_id"])
+                            continue
                         ep = float(pos["entry_price"])
                         pr = (exec_px / ep - 1.0) if side == "LONG" else (1.0 - exec_px / ep)
                         payout = round(float(pos["margin_rmb"]) * (1.0 + pr - 0.0006), 2)
@@ -1292,6 +1393,7 @@ def _load_instant_fallback_from_audit_cache() -> None:
                 lp = float(sub_r[-1][4])
                 mkts[sym] = {
                     "bid1": lp * 0.9999, "ask1": lp * 1.0001, "lot_rmb": 38.0,
+                    "ts": [int(r[0]) for r in sub_r],
                     "o": [float(r[1]) for r in sub_r], "h": [float(r[2]) for r in sub_r],
                     "l": [float(r[3]) for r in sub_r], "c": [float(r[4]) for r in sub_r],
                     "v": [float(r[5]) for r in sub_r],
@@ -1306,6 +1408,7 @@ def _load_instant_fallback_from_audit_cache() -> None:
                 lp = c_arr[-1]
                 mkts[sym] = {
                     "bid1": lp * 0.9999, "ask1": lp * 1.0001, "lot_rmb": 38.0,
+                    "ts": [int(x) for x in d["Ts"][-760:]] if "Ts" in d else list(range(len(c_arr))),
                     "o": [float(x) for x in d["Open"][-760:]], "h": [float(x) for x in d["High"][-760:]],
                     "l": [float(x) for x in d["Low"][-760:]], "c": c_arr,
                     "v": [float(x) for x in d["Volume"][-760:]],
