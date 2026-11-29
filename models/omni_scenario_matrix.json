@@ -1,6 +1,6 @@
 {
   "matrix_version": "10.0.0-infinite-gpu-evolved",
-  "updated_at_utc": "2026-11-28T22:56:23Z",
+  "updated_at_utc": "2026-11-28T20:17:16Z",
   "capital_tiers": {
     "T1_MICRO_500_2K": {
       "reference_rmb": 1000.0,
@@ -44,7 +44,7 @@
       "tp_mult": 1.35,
       "sl_mult": 1.246,
       "edge_floor_delta": -0.005,
-      "samples_evaluated": 19691
+      "samples_evaluated": 19694
     },
     "R2_WATERFALL_BEAR": {
       "offset_mult": 1.00,
@@ -70,9 +70,9 @@
     "R5_FUNDING_EUPHORIA": {
       "offset_mult": 1.00,
       "tp_mult": 1.35,
-      "sl_mult": 1.25,
+      "sl_mult": 1.249,
       "edge_floor_delta": -0.005,
-      "samples_evaluated": 14086
+      "samples_evaluated": 14089
     },
     "R6_SHORT_SQUEEZE_TRAP": {
       "offset_mult": 1.00,
@@ -82,10 +82,10 @@
       "samples_evaluated": 3356
     },
     "R7_MACRO_DEPEG_SHOCK": {
-      "offset_mult": 1.449,
-      "tp_mult": 0.833,
+      "offset_mult": 1.45,
+      "tp_mult": 0.834,
       "sl_mult": 1.211,
-      "edge_floor_delta": -0.005,
+      "edge_floor_delta": 0.0142,
       "samples_evaluated": 114
     },
     "R8_WEEKEND_ILLIQUID": {

@@ -274,14 +274,12 @@ class OnlineSelfLearner:
 # 2. 手机一连上网全自动无感 OTA 热更新引擎 (AutonomousOTAUpdater)
 # ============================================================================
 def _validate_npz_brain(npz_path: Path) -> bool:
-    """冒烟验证下载的新一代 .npz 五核大脑权重（主核 / 高频核 / 动态出场核 / FinBERT政策核）"""
+    """冒烟验证下载的新一代 .npz 双核大脑权重（20维微观Alpha核 + 8192维FinBERT政策情绪核）"""
     try:
         with zipfile.ZipFile(npz_path, "r") as zf:
             names = set(zf.namelist())
             if npz_path.name == "policy_brain_edge.npz":
                 return {"w1.npy", "b1.npy", "w2.npy", "b2.npy"}.issubset(names)
-            if npz_path.name == "quant_exit_rl_edge.npz":
-                return {"feat_mean.npy", "feat_std.npy", "w1.npy", "b1.npy", "w2.npy", "b2.npy", "w3.npy", "b3.npy"}.issubset(names)
             required = {"feat_mean.npy", "feat_std.npy", "w1.npy", "b1.npy", "w2.npy", "b2.npy", "w3.npy", "b3.npy", "gw.npy", "gb.npy"}
             return required.issubset(names)
     except Exception:
@@ -489,13 +487,9 @@ def main() -> None:
         tracked = [
             "models/quant_alpha_edge.npz",
             "models/quant_hf15m_edge.npz",
-            "models/quant_exit_rl_edge.npz",
-            "models/quant_leadlag_statarb_edge.npz",
-            "models/quant_antibot_squeeze_edge.npz",
             "models/policy_brain_edge.npz",
             "models/colab_calibrated_params.json",
             "models/omni_scenario_matrix.json",
-            "models/cross_macro_shield.json",
             "intel_vault/quant_strategy_signals.json",
             "intel_vault/omni_harvest_latest.json",
             "models/V14_24MONTH_INSTITUTIONAL_AUDIT.json",
