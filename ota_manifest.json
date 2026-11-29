@@ -1,7 +1,7 @@
 {
   "version": "9.0.12",
   "brain_generation": 12,
-  "published_at_utc": "2026-11-29T07:43:12Z",
+  "published_at_utc": "2026-11-29T17:00:13Z",
   "files": {
     "models/quant_alpha_edge.npz": {
       "sha256": "a89c41021b04dc71a498ee430590c797aca0a3cd7455c962c7ab754cc2614b29",
@@ -36,12 +36,12 @@
       "size": 325
     },
     "intel_vault/quant_strategy_signals.json": {
-      "sha256": "ecbb2d8975e6855eee40f83aae32f1893f2c7d35f0393fd902eb2b748346f5ea",
+      "sha256": "98001199fa5f2f53a60f5e12363388945d5d4117c54e5212cd177308ac1e1691",
       "size": 1842
     },
     "intel_vault/omni_harvest_latest.json": {
-      "sha256": "93c5f5a76ea130dfb0bbd680c7882df6cea1675ae6bb55979bfd810069bb2e9e",
-      "size": 380869
+      "sha256": "d0ba3034a7f50de107bfd8acff7c8c76df555b3049557c9f7abd946f2427503a",
+      "size": 566368
     },
     "models/V14_24MONTH_INSTITUTIONAL_AUDIT.json": {
       "sha256": "66d13a92783e5ad1c9ac9135d409f1fc1994fe3023886d065f500d1e6bb7fadc",
