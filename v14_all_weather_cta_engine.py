@@ -48,7 +48,7 @@ class DeepQuantV14TriCoreEngine:
 
     @staticmethod
     def _ewma(xs: List[float], span: int) -> float:
-        if not xs:
+        if xs is None or len(xs) == 0:
             return 0.0
         alpha = 2.0 / (span + 1.0)
         value = float(xs[0])
@@ -108,6 +108,8 @@ class DeepQuantV14TriCoreEngine:
         self.flush_cooldown_left[sym] = max(0, int(cooldown))
 
     def _clear_symbol(self, sym: str) -> None:
+        if sym == self.GOLD_SYM:
+            self.prev_gold_w = 0.0
         if sym in self.prev_cta_w:
             self.prev_cta_w[sym] = 0.0
         if sym in self.flush_active_w:
@@ -134,7 +136,10 @@ class DeepQuantV14TriCoreEngine:
             if not isinstance(raw, dict):
                 invalid.add(sym)
                 continue
-            data = {key: list(value) if isinstance(value, (list, tuple)) else value for key, value in raw.items()}
+            # Timestamp-free hot paths can safely retain the caller's
+            # sequences.  Timestamp alignment below materializes only the
+            # columns that need reindexing.
+            data = dict(raw)
             ts_key = "ts" if "ts" in data else ("Ts" if "Ts" in data else None)
             if ts_key is not None:
                 ts = data.get(ts_key)
@@ -173,7 +178,7 @@ class DeepQuantV14TriCoreEngine:
         return prepared, invalid, common_latest
 
     def _update_ema_state(self, sym: str, closes: List[float], step_bars: int) -> None:
-        if not closes or any(not self._finite_positive(value) for value in closes):
+        if closes is None or len(closes) == 0 or any(not self._finite_positive(value) for value in closes):
             self._clear_symbol(sym)
             return
         current = self.ema_state.get(sym)
@@ -260,7 +265,8 @@ class DeepQuantV14TriCoreEngine:
             utc_boundary = (eff_ts // self.HOUR_MS) % 24 == 0
             do_daily = (not rebalance_daily) or self.last_daily_ts_ms is None or utc_boundary or (eff_ts - self.last_daily_ts_ms >= 24 * self.HOUR_MS) or gap_reset
         else:
-            do_daily = (not rebalance_daily) or self.last_daily_ts_ms is None or (self.bar_count - 1) % 24 == 0
+            # Timestamp-free callers retain the historical call-count cadence.
+            do_daily = (not rebalance_daily) or ((self.bar_count - 1) % 24 == 0)
 
         all_symbols = self.CRYPTO_9 + [self.GOLD_SYM]
         for symbol in all_symbols:
@@ -269,7 +275,7 @@ class DeepQuantV14TriCoreEngine:
         step = 1 if self.last_bar_ts_ms is None or eff_ts is None else max(1, (eff_ts - self.last_bar_ts_ms) // self.HOUR_MS)
         for symbol, data in prepared.items():
             closes = data.get("close")
-            if not isinstance(closes, list) or not closes or any(not self._finite_positive(value) for value in closes):
+            if not hasattr(closes, "__len__") or len(closes) == 0 or any(not self._finite_positive(value) for value in closes):
                 self._clear_symbol(symbol)
             else:
                 self._update_ema_state(symbol, closes, step)

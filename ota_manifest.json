@@ -1,7 +1,7 @@
 {
-  "version": "14.1.0",
-  "brain_generation": 22,
-  "published_at_utc": "2026-11-29T01:04:43Z",
+  "version": "14.1.1",
+  "brain_generation": 23,
+  "published_at_utc": "2026-11-29T01:47:24Z",
   "files": {
     "models/quant_alpha_edge.npz": {
       "sha256": "a89c41021b04dc71a498ee430590c797aca0a3cd7455c962c7ab754cc2614b29",
@@ -24,7 +24,7 @@
       "size": 2418123
     },
     "models/colab_calibrated_params.json": {
-      "sha256": "91f8e6137ab343fcdf03fb1b6f6e7fc0b22a97ed4a7695ad4442812d3637b2eb",
+      "sha256": "9214e9e03c784ba98951bcaf0dda1020691da4d0460522c5c1fc33cc7ee3b2eb",
       "size": 606
     },
     "models/omni_scenario_matrix.json": {
@@ -44,16 +44,16 @@
       "size": 477717
     },
     "models/V14_24MONTH_INSTITUTIONAL_AUDIT.json": {
-      "sha256": "c2d2a8d55156fb78125c370eb87c6a0d7e5319ab42f1edb46ae0b253c2228344",
-      "size": 8175
+      "sha256": "321134863c1d1b1800cc07e7e8a570d8d092d59cd648e99d0945fd7b1537118e",
+      "size": 16036
     },
     "deepquant_self_evolver.py": {
       "sha256": "e3e9e10d1a5a3e80afea1a3f016c9b6049a8616a10c3f8ec1c1d2bdfdccf815b",
       "size": 23160
     },
     "v14_all_weather_cta_engine.py": {
-      "sha256": "5687b9c1df1bbee2a129d6afc75cb8c09d1a78a04d13a0c8a28a75ddcc737c91",
-      "size": 23856
+      "sha256": "b6aaa04e0732fff1974ee84bc06f0c7c27666e5108dec7bd09696126a7d70b9d",
+      "size": 24126
     },
     "institutional_v6_engine.py": {
       "sha256": "6ec2507983b8c251eb9895e8038620b32debf4a13248fdda099cccfd97b0fb29",
