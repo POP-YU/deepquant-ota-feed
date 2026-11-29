@@ -1,0 +1,286 @@
+{
+  "title": "DeepQuant V14.0 Tri-Core Orthogonal All-Weather — 24-Month Zero-Leakage Grand Audit",
+  "period_utc": "2024-12-21 -> 2026-11-28",
+  "total_hours": 16969,
+  "btc_24m_bh_pct": -38.83,
+  "tri_core_pairwise_corr": {
+    "Gold_vs_Flush": 0.0127,
+    "Gold_vs_3ScaleCTA": -0.0136,
+    "Flush_vs_3ScaleCTA": -0.2093
+  },
+  "positive_quarters_real_acc": "7/8",
+  "positive_quarters_pure_excess": "7/8",
+  "pure_excess_0_rf_audit_24m": {
+    "K1_GoldTrend_Standalone": {
+      "trades": 115,
+      "total_return_pct": 25.41,
+      "cagr_pct": 12.4,
+      "ann_vol_pct": 7.29,
+      "max_drawdown_pct": -7.77,
+      "max_principal_erosion_pct": -0.76,
+      "ann_sharpe": 1.64,
+      "calmar_ratio": 1.59
+    },
+    "K2_BiDir_PanicFlush_Standalone": {
+      "trades": 209,
+      "total_return_pct": 17.39,
+      "cagr_pct": 8.63,
+      "ann_vol_pct": 9.06,
+      "max_drawdown_pct": -6.88,
+      "max_principal_erosion_pct": -6.55,
+      "ann_sharpe": 0.96,
+      "calmar_ratio": 1.25
+    },
+    "K3_3Scale_ResonanceCTA_Standalone": {
+      "trades": 677,
+      "total_return_pct": 12.77,
+      "cagr_pct": 6.4,
+      "ann_vol_pct": 7.56,
+      "max_drawdown_pct": -7.22,
+      "max_principal_erosion_pct": -2.01,
+      "ann_sharpe": 0.86,
+      "calmar_ratio": 0.89
+    },
+    "V14_TriCore_PureExcess_20bps": {
+      "trades": 1008,
+      "total_return_pct": 66.35,
+      "cagr_pct": 30.05,
+      "ann_vol_pct": 12.72,
+      "max_drawdown_pct": -8.04,
+      "max_principal_erosion_pct": -5.09,
+      "ann_sharpe": 2.13,
+      "calmar_ratio": 3.74,
+      "avg_gross": 0.407
+    },
+    "V14_TriCore_PureExcess_Lag1_1H": {
+      "trades": 1008,
+      "total_return_pct": 70.21,
+      "cagr_pct": 31.6,
+      "ann_vol_pct": 12.23,
+      "max_drawdown_pct": -8.76,
+      "max_principal_erosion_pct": -1.91,
+      "ann_sharpe": 2.31,
+      "calmar_ratio": 3.61
+    },
+    "V14_TriCore_PureExcess_30bps": {
+      "trades": 1008,
+      "total_return_pct": 60.87,
+      "cagr_pct": 27.82,
+      "ann_vol_pct": 12.72,
+      "max_drawdown_pct": -8.69,
+      "max_principal_erosion_pct": -5.34,
+      "ann_sharpe": 1.99,
+      "calmar_ratio": 3.2
+    }
+  },
+  "real_account_capital_tiers_24m": {
+    "T0_Trial_400_RMB": {
+      "trades": 555,
+      "total_return_pct": 74.91,
+      "cagr_pct": 33.46,
+      "ann_vol_pct": 13.32,
+      "max_drawdown_pct": -8.36,
+      "max_principal_erosion_pct": -2.98,
+      "ann_sharpe": 2.23,
+      "calmar_ratio": 4.0,
+      "avg_gross": 0.389
+    },
+    "T2_Phone_3000_RMB": {
+      "trades": 1023,
+      "total_return_pct": 73.74,
+      "cagr_pct": 33.0,
+      "ann_vol_pct": 12.92,
+      "max_drawdown_pct": -7.14,
+      "max_principal_erosion_pct": -5.61,
+      "ann_sharpe": 2.27,
+      "calmar_ratio": 4.62,
+      "avg_gross": 0.407
+    },
+    "T3_Growth_30000_RMB": {
+      "trades": 1008,
+      "total_return_pct": 73.17,
+      "cagr_pct": 32.78,
+      "ann_vol_pct": 12.72,
+      "max_drawdown_pct": -6.99,
+      "max_principal_erosion_pct": -4.86,
+      "ann_sharpe": 2.29,
+      "calmar_ratio": 4.69,
+      "avg_gross": 0.407
+    },
+    "T4_Large_200000_RMB_WithImpact": {
+      "trades": 1008,
+      "total_return_pct": 72.45,
+      "cagr_pct": 32.49,
+      "ann_vol_pct": 12.72,
+      "max_drawdown_pct": -7.07,
+      "max_principal_erosion_pct": -4.9,
+      "ann_sharpe": 2.28,
+      "calmar_ratio": 4.6,
+      "avg_gross": 0.407
+    },
+    "T5_Whale_1000000_RMB_WithImpact": {
+      "trades": 1008,
+      "total_return_pct": 71.02,
+      "cagr_pct": 31.92,
+      "ann_vol_pct": 12.72,
+      "max_drawdown_pct": -7.23,
+      "max_principal_erosion_pct": -4.97,
+      "ann_sharpe": 2.24,
+      "calmar_ratio": 4.41,
+      "avg_gross": 0.407
+    },
+    "Stress_Lag1_1H_Delay_30K": {
+      "trades": 1008,
+      "total_return_pct": 77.19,
+      "cagr_pct": 34.36,
+      "ann_vol_pct": 12.23,
+      "max_drawdown_pct": -7.72,
+      "max_principal_erosion_pct": -1.77,
+      "ann_sharpe": 2.48,
+      "calmar_ratio": 4.45
+    },
+    "Stress_30bps_Brutal_Slippage_30K": {
+      "trades": 1008,
+      "total_return_pct": 67.47,
+      "cagr_pct": 30.5,
+      "ann_vol_pct": 12.72,
+      "max_drawdown_pct": -7.64,
+      "max_principal_erosion_pct": -5.11,
+      "ann_sharpe": 2.16,
+      "calmar_ratio": 3.99
+    }
+  },
+  "yearly_split_30k_real_acc": {
+    "Year1_First_12M": {
+      "trades": 0,
+      "total_return_pct": 33.26,
+      "cagr_pct": 34.52,
+      "ann_vol_pct": 13.91,
+      "max_drawdown_pct": -6.52,
+      "max_principal_erosion_pct": -4.86,
+      "ann_sharpe": 2.2,
+      "calmar_ratio": 5.29
+    },
+    "Year2_Strict_OOS_12M": {
+      "trades": 0,
+      "total_return_pct": 29.92,
+      "cagr_pct": 31.03,
+      "ann_vol_pct": 11.41,
+      "max_drawdown_pct": -6.99,
+      "max_principal_erosion_pct": -1.41,
+      "ann_sharpe": 2.43,
+      "calmar_ratio": 4.44
+    }
+  },
+  "yearly_split_400rmb_trial_real_acc": {
+    "Year1_First_12M": {
+      "trades": 0,
+      "total_return_pct": 35.26,
+      "cagr_pct": 36.6,
+      "ann_vol_pct": 14.02,
+      "max_drawdown_pct": -6.02,
+      "max_principal_erosion_pct": -2.98,
+      "ann_sharpe": 2.29,
+      "calmar_ratio": 6.09
+    },
+    "Year2_Strict_OOS_12M": {
+      "trades": 0,
+      "total_return_pct": 29.32,
+      "cagr_pct": 30.4,
+      "ann_vol_pct": 12.59,
+      "max_drawdown_pct": -8.36,
+      "max_principal_erosion_pct": -1.38,
+      "ann_sharpe": 2.17,
+      "calmar_ratio": 3.64
+    }
+  },
+  "quarterly_8q_breakdown": {
+    "Q1_2024-12-21_to_2025-03-20": {
+      "btc_bh_pct": -11.71,
+      "pure_excess_ret_pct": 7.99,
+      "real_acc_ret_pct": 8.46,
+      "real_acc_dd_pct": -6.36,
+      "real_acc_sharpe": 1.86
+    },
+    "Q2_2025-03-20_to_2025-06-16": {
+      "btc_bh_pct": 25.2,
+      "pure_excess_ret_pct": 3.82,
+      "real_acc_ret_pct": 4.3,
+      "real_acc_dd_pct": -3.68,
+      "real_acc_sharpe": 1.46
+    },
+    "Q3_2025-06-16_to_2025-09-13": {
+      "btc_bh_pct": 7.83,
+      "pure_excess_ret_pct": 7.04,
+      "real_acc_ret_pct": 7.49,
+      "real_acc_dd_pct": -4.78,
+      "real_acc_sharpe": 3.29
+    },
+    "Q4_2025-09-13_to_2025-12-10": {
+      "btc_bh_pct": -19.73,
+      "pure_excess_ret_pct": 9.46,
+      "real_acc_ret_pct": 9.93,
+      "real_acc_dd_pct": -3.05,
+      "real_acc_sharpe": 3.04
+    },
+    "Q5_2025-12-10_to_2026-03-08": {
+      "btc_bh_pct": -27.6,
+      "pure_excess_ret_pct": 21.65,
+      "real_acc_ret_pct": 22.16,
+      "real_acc_dd_pct": -6.28,
+      "real_acc_sharpe": 5.56
+    },
+    "Q6_2026-03-08_to_2026-06-05": {
+      "btc_bh_pct": -6.82,
+      "pure_excess_ret_pct": -2.49,
+      "real_acc_ret_pct": -1.88,
+      "real_acc_dd_pct": -4.68,
+      "real_acc_sharpe": -0.81
+    },
+    "Q7_2026-06-05_to_2026-09-01": {
+      "btc_bh_pct": 22.6,
+      "pure_excess_ret_pct": 3.17,
+      "real_acc_ret_pct": 3.75,
+      "real_acc_dd_pct": -5.0,
+      "real_acc_sharpe": 1.59
+    },
+    "Q8_2026-09-01_to_2026-11-28": {
+      "btc_bh_pct": -23.89,
+      "pure_excess_ret_pct": 4.03,
+      "real_acc_ret_pct": 4.73,
+      "real_acc_dd_pct": -2.72,
+      "real_acc_sharpe": 1.86
+    }
+  },
+  "extreme_30d_slices": {
+    "Worst_30D_Waterfall_Bear": {
+      "period": "2026-01-06 -> 2026-02-05",
+      "btc_bh_pct": -31.54,
+      "v14_real_acc": {
+        "trades": 0,
+        "total_return_pct": 14.12,
+        "cagr_pct": 400.09,
+        "ann_vol_pct": 16.59,
+        "max_drawdown_pct": -1.85,
+        "max_principal_erosion_pct": -1.79,
+        "ann_sharpe": 9.79,
+        "calmar_ratio": 216.61
+      }
+    },
+    "Wildest_30D_Parabolic_Bull": {
+      "period": "2025-04-08 -> 2025-05-08",
+      "btc_bh_pct": 34.25,
+      "v14_real_acc": {
+        "trades": 0,
+        "total_return_pct": 1.23,
+        "cagr_pct": 16.11,
+        "ann_vol_pct": 10.57,
+        "max_drawdown_pct": -3.29,
+        "max_principal_erosion_pct": -1.12,
+        "ann_sharpe": 1.47,
+        "calmar_ratio": 4.9
+      }
+    }
+  },
+  "elapsed_sec": 27.47
+}

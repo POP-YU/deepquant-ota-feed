@@ -40,42 +40,42 @@
   },
   "scenario_regimes": {
     "R1_PARABOLIC_BULL": {
-      "offset_mult": 1.45,
+      "offset_mult": 1.00,
       "tp_mult": 1.35,
       "sl_mult": 1.246,
       "edge_floor_delta": -0.005,
       "samples_evaluated": 19691
     },
     "R2_WATERFALL_BEAR": {
-      "offset_mult": 1.45,
+      "offset_mult": 1.00,
       "tp_mult": 1.35,
       "sl_mult": 1.242,
       "edge_floor_delta": -0.005,
       "samples_evaluated": 24992
     },
     "R3_CHOPPY_GRINDER": {
-      "offset_mult": 1.45,
+      "offset_mult": 1.00,
       "tp_mult": 1.342,
       "sl_mult": 1.176,
       "edge_floor_delta": 0.045,
       "samples_evaluated": 2000
     },
     "R4_WHIPSAW_STOPHUNT": {
-      "offset_mult": 1.45,
+      "offset_mult": 1.00,
       "tp_mult": 1.343,
       "sl_mult": 1.174,
       "edge_floor_delta": 0.045,
       "samples_evaluated": 2000
     },
     "R5_FUNDING_EUPHORIA": {
-      "offset_mult": 1.45,
+      "offset_mult": 1.00,
       "tp_mult": 1.35,
       "sl_mult": 1.25,
       "edge_floor_delta": -0.005,
       "samples_evaluated": 14086
     },
     "R6_SHORT_SQUEEZE_TRAP": {
-      "offset_mult": 1.45,
+      "offset_mult": 1.00,
       "tp_mult": 1.345,
       "sl_mult": 1.201,
       "edge_floor_delta": -0.005,
@@ -89,7 +89,7 @@
       "samples_evaluated": 114
     },
     "R8_WEEKEND_ILLIQUID": {
-      "offset_mult": 1.45,
+      "offset_mult": 1.00,
       "tp_mult": 1.336,
       "sl_mult": 1.176,
       "edge_floor_delta": 0.045,

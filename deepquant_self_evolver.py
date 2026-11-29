@@ -306,17 +306,25 @@ def _validate_staged_file(rel_path: str, staged_path: Path) -> bool:
     return staged_path.stat().st_size > 16
 
 
+def _ver_tuple(v: str) -> Tuple[int, ...]:
+    nums = [int(x) for x in "".join(ch if ch.isdigit() else "." for ch in str(v)).split(".") if x != ""]
+    return tuple(nums[:4]) if nums else (0, 0, 0)
+
+
+MIN_ENGINE_VERSION = (14, 0, 0)
+
+
 def load_ota_status() -> Dict:
     default_st = {
         "ota_enabled": True,
-        "current_version": "5.5.0",
-        "brain_generation": 1,
+        "current_version": "14.0.0",
+        "brain_generation": 14,
         "last_check_time": "等待首次联网检查",
-        "last_upgrade_time": "出厂预装 V5.5",
+        "last_upgrade_time": "V14.0 铁三角正交全天候版",
         "active_mirror": "",
         "online": False,
         "updated_files_last_run": [],
-        "message": "联网即自动无感热升级（免电脑/免AI软件）",
+        "message": "联网即自动无感热升级（内置防CDN缓存降级锁）",
     }
     if OTA_STATUS_FILE.is_file():
         try:
@@ -368,8 +376,15 @@ def run_ota_sync(force: bool = False, min_interval_sec: float = 1200.0) -> Dict:
 
     st["online"] = True
     st["active_mirror"] = chosen_base.split("/")[2]
-    remote_ver = str(manifest.get("version", st.get("current_version", "5.5.0")))
-    remote_gen = int(manifest.get("brain_generation", st.get("brain_generation", 1)))
+    local_ver_str = str(st.get("current_version", "14.0.0"))
+    remote_ver = str(manifest.get("version", local_ver_str))
+    remote_gen = int(manifest.get("brain_generation", st.get("brain_generation", 14)))
+    floor_v = max(_ver_tuple(local_ver_str), MIN_ENGINE_VERSION)
+    if _ver_tuple(remote_ver) < floor_v:
+        st["current_version"] = ".".join(str(x) for x in floor_v)
+        st["message"] = f"本地引擎 v{st['current_version']} 高于镜像缓存 v{remote_ver}，防降级锁已保护本地新版内核"
+        OTA_STATUS_FILE.write_text(json.dumps(st, ensure_ascii=False, indent=2), "utf-8")
+        return st
     files_map: Dict[str, Dict] = manifest.get("files") or {}
 
     staging_dir = STATE_DIR / ".ota_staging"
@@ -483,7 +498,9 @@ def main() -> None:
             "models/cross_macro_shield.json",
             "intel_vault/quant_strategy_signals.json",
             "intel_vault/omni_harvest_latest.json",
+            "models/V14_24MONTH_INSTITUTIONAL_AUDIT.json",
             "deepquant_self_evolver.py",
+            "v14_all_weather_cta_engine.py",
             "institutional_v6_engine.py",
             "r15_pure_stdlib_trader.py",
             "deepquant_studio_app.py",
