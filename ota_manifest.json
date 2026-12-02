@@ -1,10 +1,10 @@
 {
-  "version": "14.2.0",
-  "brain_generation": 24,
-  "release_serial": 1796236792,
+  "version": "9.0.12",
+  "brain_generation": 12,
+  "release_serial": 1796247948,
   "public_key_id": "deepquant-release-2026",
   "signature": "",
-  "published_at_utc": "2026-12-02T18:39:52Z",
+  "published_at_utc": "2026-12-02T21:45:48Z",
   "files": {
     "models/quant_alpha_edge.npz": {
       "sha256": "a89c41021b04dc71a498ee430590c797aca0a3cd7455c962c7ab754cc2614b29",
@@ -27,32 +27,32 @@
       "size": 2418123
     },
     "models/colab_calibrated_params.json": {
-      "sha256": "9214e9e03c784ba98951bcaf0dda1020691da4d0460522c5c1fc33cc7ee3b2eb",
-      "size": 606
+      "sha256": "f512d8e66f06800ec8c263d90ee022c21c8c7d62c50c1f1aa5858aa4a1a5cbf5",
+      "size": 579
     },
     "models/omni_scenario_matrix.json": {
       "sha256": "13c81de6d8f59bce2cdc51ee70557ce921512ca97c6e23659de2428820c7482d",
       "size": 2984
     },
     "models/cross_macro_shield.json": {
-      "sha256": "73e6b76df007045a5f1bd9a333da51fab95a21920effea4414e0cb252abea8d5",
-      "size": 338
+      "sha256": "586b69b06bfe1290f66ccfbe57791b56482848a7db5f1056b3b0eeac39942c99",
+      "size": 325
     },
     "intel_vault/quant_strategy_signals.json": {
-      "sha256": "b2d4867f4f760ee2fd7333b15ca3424f3874389acce8867f999552a0735d5306",
-      "size": 1871
+      "sha256": "b197a22492463ba1b3d77ff08844b086963e84120d2c33059822ddefd21b40bc",
+      "size": 1842
     },
     "intel_vault/omni_harvest_latest.json": {
-      "sha256": "77732f6899a5ce33eea9be1aae87a881f1a15f51dd971d5f06cdd82eb0762eb4",
-      "size": 477717
+      "sha256": "8fd79fac8a5f850c80ec4ee4934c7163ddd77402a086de294106f3f8603cbbbf",
+      "size": 427517
     },
     "models/V14_24MONTH_INSTITUTIONAL_AUDIT.json": {
-      "sha256": "321134863c1d1b1800cc07e7e8a570d8d092d59cd648e99d0945fd7b1537118e",
-      "size": 16036
+      "sha256": "66d13a92783e5ad1c9ac9135d409f1fc1994fe3023886d065f500d1e6bb7fadc",
+      "size": 15504
     },
     "deepquant_self_evolver.py": {
-      "sha256": "bbf201aeb21444db697c26286a32959dd5e8c4213f5bae30ea0c405d94c79027",
-      "size": 33591
+      "sha256": "33290765d00a472be2295181cb15dcddec80570e39ba861781f7e0a2de32b3bc",
+      "size": 32811
     },
     "v14_all_weather_cta_engine.py": {
       "sha256": "b6aaa04e0732fff1974ee84bc06f0c7c27666e5108dec7bd09696126a7d70b9d",
