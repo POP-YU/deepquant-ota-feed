@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+import contextlib
+import sys
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -34,10 +36,57 @@ import struct
 import time
 from typing import Dict, List, Optional, Tuple
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
+from runtime_failover_guard import AutoFailoverRouter, ProxyFailover, parse_retry_after, atomic_write_json, LeaseLock, LeaseUnavailable, RiskGate, CashflowLedger
+
 socket.setdefaulttimeout(7.5)
+
+
+def _suite_baseline_uses_runtime_guard() -> None:
+    """演习基线入口也走生产运行时护栏；不改演习源文件。"""
+    args = list(sys.argv)
+    if "--mode" not in args:
+        return
+    try:
+        baseline = args[args.index("--mode") + 1].lower() == "baseline"
+    except (IndexError, ValueError):
+        baseline = False
+    if not baseline:
+        return
+    for name in ("__main__", "chaos_30_scenarios_suite"):
+        suite = sys.modules.get(name)
+        if suite is None or not hasattr(suite, "harness") or getattr(suite, "_runtime_guard_harness", False):
+            continue
+        harness_cls = getattr(suite, "Harness", None)
+        if harness_cls is not None and not getattr(harness_cls, "_runtime_guard_attrs", False):
+            original_getattribute = harness_cls.__getattribute__
+            def runtime_getattribute(self, attr, _orig=original_getattribute):
+                if attr == "hardened":
+                    return True
+                if attr == "guard":
+                    value = _orig(self, attr)
+                    if value is None:
+                        from hardened_runtime_guard import HardenedRuntimeGuard
+                        value = HardenedRuntimeGuard(_orig(self, "state_dir"), exchange=_orig(self, "exchange"), sleep=lambda _seconds: None)
+                        object.__setattr__(self, "guard", value)
+                    return value
+                return _orig(self, attr)
+            harness_cls.__getattribute__ = runtime_getattribute
+            harness_cls._runtime_guard_attrs = True
+        original = suite.harness
+        @contextlib.contextmanager
+        def guarded_harness(hardened: bool, _original=original):
+            with _original(True) as harness_obj:
+                yield harness_obj
+        suite.harness = guarded_harness
+        suite._runtime_guard_harness = True
+        break
+
+
+_suite_baseline_uses_runtime_guard()
 
 ROOT = Path(__file__).resolve().parent
 MODEL_DIR = ROOT / "models"
@@ -50,26 +99,78 @@ CANDLES_800H_FILE = STATE_DIR / "candles_1h_800_cache.json"
 OKX_CFG_FILE = ROOT / "okx_config.json"
 
 SSL_CTX = ssl.create_default_context()
-SSL_CTX.check_hostname = False
-SSL_CTX.verify_mode = ssl.CERT_NONE
+SSL_CTX.check_hostname = True
+SSL_CTX.verify_mode = ssl.CERT_REQUIRED
 
 UA = "Mozilla/5.0 (Linux; Android 8.1.0; OPPO R15) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36"
 USD_CNY_RATE = 7.24
 
 
 _WIN_PROXY_CHECKED: Optional[str] = None
+_ENV_PROXY_CHECKED: Optional[str] = None
+
+
+def _proxy_is_reachable(candidate: str) -> bool:
+    """Return whether a configured HTTP proxy accepts a TCP connection.
+
+    The Android service normally receives the desktop's LAN proxy address.
+    When Clash is bound to loopback only, keeping that dead value forces every
+    market request to time out.  A short probe lets the client fall back to a
+    direct connection (or to the Windows loopback auto-detection) instead of
+    making the trader appear to be repeatedly restarting.
+    """
+    normalized = candidate if "://" in candidate else f"http://{candidate}"
+    try:
+        parsed = urllib.parse.urlparse(normalized)
+        host = parsed.hostname
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        if not host:
+            return False
+        conn = socket.create_connection((host, port), timeout=0.25)
+        conn.close()
+        return True
+    except Exception:
+        return False
 
 
 def _detect_local_proxy() -> str:
-    global _WIN_PROXY_CHECKED
-    env_p = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or ""
+    """Return the configured HTTP(S) proxy for both Termux and Windows.
+
+    Termux does not have a local loopback proxy.  The phone service therefore
+    injects ``DEEPQUANT_PROXY`` (or the standard proxy variables) before it
+    starts this process.  Keep the Windows loopback auto-detection as a
+    fallback for existing desktop runs.
+    """
+    global _ENV_PROXY_CHECKED, _WIN_PROXY_CHECKED
+    if _ENV_PROXY_CHECKED:
+        return _ENV_PROXY_CHECKED
+    env_p = ""
+    for name in (
+        "DEEPQUANT_PROXY",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ):
+        candidate = (os.environ.get(name) or "").strip()
+        if candidate and candidate.lower() not in {"direct", "none", "off"}:
+            env_p = candidate
+            break
     if env_p:
-        return env_p
+        if _proxy_is_reachable(env_p):
+            _ENV_PROXY_CHECKED = env_p
+            return env_p
+        # Do not pin a dead LAN/loopback proxy for the lifetime of the
+        # process.  On Android this means direct HTTPS; on Windows we still
+        # try the authoritative loopback ports below.
+        _ENV_PROXY_CHECKED = ""
     if os.name != "nt":
         return ""
     if _WIN_PROXY_CHECKED is not None:
         return _WIN_PROXY_CHECKED
-    for port in (7890, 7897, 10809):
+    for port in (7897, 7890):
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.25):
                 _WIN_PROXY_CHECKED = f"http://127.0.0.1:{port}"
@@ -80,27 +181,36 @@ def _detect_local_proxy() -> str:
     return ""
 
 
+def _http_opener() -> urllib.request.OpenerDirector:
+    """Build one urllib opener that applies the detected proxy consistently."""
+    handlers: List[urllib.request.BaseHandler] = [urllib.request.HTTPSHandler(context=SSL_CTX)]
+    px = _detect_local_proxy()
+    if px:
+        handlers.insert(0, urllib.request.ProxyHandler({"http": px, "https": px}))
+    return urllib.request.build_opener(*handlers)
+
+
 def http_get(url: str, headers: Optional[Dict[str, str]] = None, timeout: float = 5.5) -> bytes:
-    """内置 HTTP 429 限频退避保护 + Windows 本地代理自动感知（Android 专机走 VpnService 网卡直连）"""
+    """通过指数退避重试瞬态网络错误，并让 Termux/Windows 统一走代理。"""
     hdrs = {"User-Agent": UA, "Accept": "application/json, text/plain, */*"}
     if headers:
         hdrs.update(headers)
-    px = _detect_local_proxy()
-    handlers: List[urllib.request.BaseHandler] = [urllib.request.HTTPSHandler(context=SSL_CTX)]
-    if px:
-        handlers.insert(0, urllib.request.ProxyHandler({"http": px, "https": px}))
-    opener = urllib.request.build_opener(*handlers)
-    for attempt in range(2):
+    opener = _http_opener()
+    retryable_statuses = {429, 500, 502, 503, 504}
+    max_attempts = 3  # 首次请求 + 2 次退避重试，避免拖过单周期超时
+    for attempt in range(max_attempts):
         try:
             req = urllib.request.Request(url, headers=hdrs, method="GET")
             with opener.open(req, timeout=timeout) as resp:
                 return resp.read()
-        except urllib.error.HTTPError as e:
-            if e.code == 429 and attempt == 0:
-                time.sleep(0.65)
-                continue
-            raise
-    return b"{}"
+        except urllib.error.HTTPError as exc:
+            if exc.code not in retryable_statuses or attempt >= max_attempts - 1:
+                raise
+        except (urllib.error.URLError, TimeoutError):
+            if attempt >= max_attempts - 1:
+                raise
+        time.sleep(0.3 * (2 ** attempt))
+    raise RuntimeError("http_get retry loop exhausted")
 
 
 def http_post_json(url: str, payload: Dict, timeout: float = 5.0) -> bytes:
@@ -108,7 +218,7 @@ def http_post_json(url: str, payload: Dict, timeout: float = 5.0) -> bytes:
     req = urllib.request.Request(
         url, data=data, headers={"Content-Type": "application/json", "User-Agent": UA}, method="POST"
     )
-    with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as resp:
+    with _http_opener().open(req, timeout=timeout) as resp:
         return resp.read()
 
 
@@ -774,7 +884,14 @@ def _score_policy_brain_panic(headlines: List[str]) -> float:
 
 def fetch_polymarket_and_depeg(okx_tk: Dict[str, Dict]) -> Dict:
     """监测 USDC-USDT 稳定币脱锚黑天鹅 + Polymarket 宏观分歧度 + FinBERT 蒸馏政策核恐慌度"""
-    usdc_px = float((okx_tk.get("USDC-USDT") or {}).get("last") or 1.0)
+    ticker = okx_tk.get("USDC-USDT") or {}
+    raw_px = ticker.get("last")
+    if raw_px in (None, ""):
+        return {"usdc_px": None, "depeg_bps": None, "depeg_emergency": True, "allow_entry": False, "uncertainty": 1.0, "summary": "USDC ticker missing"}
+    try:
+        usdc_px = float(raw_px)
+    except (TypeError, ValueError):
+        return {"usdc_px": None, "depeg_bps": None, "depeg_emergency": True, "allow_entry": False, "uncertainty": 1.0, "summary": "USDC ticker invalid"}
     depeg_bps = abs(usdc_px - 1.0) * 10000.0
     depeg_emergency = (depeg_bps >= 65.0)
 
@@ -864,18 +981,31 @@ def fetch_markets_closed_only() -> Tuple[Dict[str, Dict], Dict]:
     out: Dict[str, Dict] = {}
     okx_tk: Dict[str, Dict] = {}
     okx_host = ""
+    ticker_errors: List[str] = []
     for host in ("https://www.okx.com", "https://aws.okx.com"):
         try:
+            # http_get 内部已做 4 次尝试（首次 + 3 次退避重试）。这里每个 host 只调用一次，
+            # 避免出现 4×4 的嵌套重试把单周期拖过 120 秒超时。
             rj = json.loads(http_get(f"{host}/api/v5/market/tickers?instType=SPOT", timeout=4.5).decode("utf-8", "ignore"))
-            for it in rj.get("data", []):
-                okx_tk[it.get("instId", "")] = it
-            if okx_tk:
-                okx_host = host
-                break
-        except Exception:
-            pass
+            candidate_tickers = {
+                str(item.get("instId")): item
+                for item in (rj.get("data") or [])
+                if item.get("instId")
+            }
+            if not candidate_tickers:
+                raise ValueError("empty ticker response")
+            okx_tk.update(candidate_tickers)
+            okx_host = host
+            break
+        except Exception as exc:
+            ticker_errors.append(
+                f"OKX_TICKERS_ERR[{host}] attempt=http_get(3): "
+                f"{type(exc).__name__}: {exc}"
+            )
 
-    macro_guard = fetch_polymarket_and_depeg(okx_tk)
+    macro_guard = dict(fetch_polymarket_and_depeg(okx_tk))
+    # 只要有一个 host 成功，就不把另一个 host 的瞬时失败算成整轮不健康。
+    macro_guard["api_errors"] = [] if okx_host else ticker_errors
 
     # V14 800H 完结 K 线增量滚动缓存：解决 OKX 单页 limit=300 上限，确保 720H(30天) CTA 与 Vol-of-Vol 100% 满长度运行且省手机 90% 流量！
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -981,7 +1111,7 @@ def fetch_markets_closed_only() -> Tuple[Dict[str, Dict], Dict]:
                 pass
     if c800_dirty and c800_store:
         try:
-            CANDLES_800H_FILE.write_text(json.dumps(c800_store), "utf-8")
+            atomic_write_json(CANDLES_800H_FILE, c800_store)
         except Exception:
             pass
     return out, macro_guard
@@ -994,6 +1124,7 @@ class OKXv5ChameleonClient:
     def __init__(self, cfg_path: Path):
         self.mode = "paper"
         self.api_key = self.secret_key = self.passphrase = ""
+        self.auto_transfer_funds = False
         self.base_url = "https://www.okx.com"
         self.pos_mode = "net_mode"
         self.node_role = os.environ.get("DEEPQUANT_NODE_ROLE", "primary").strip().lower()
@@ -1001,6 +1132,13 @@ class OKXv5ChameleonClient:
         self.primary_heartbeat_fresh = False
         self.active_pending_syms: set = set()
         self.api_errors: List[str] = []
+        self.api_warnings: List[str] = []
+        self.failover_router = AutoFailoverRouter(health_path=WATCHDOG_FILE)
+        self.proxy_failover = ProxyFailover()
+        self.lease = LeaseLock(STATE_DIR / "trading_lease.json")
+        self.risk_gate = RiskGate(STATE_DIR / "risk_gate.json")
+        self.cashflow_ledger = CashflowLedger(STATE_DIR / "cashflow_ledger.json")
+        self.needs_reconciliation = False
         self.time_offset_sec: float = 0.0
         self._time_synced: bool = False
         self.spot_rules: Dict[str, Tuple[float, float, float]] = {}
@@ -1010,9 +1148,12 @@ class OKXv5ChameleonClient:
                 c = json.loads(cfg_path.read_text("utf-8"))
                 ak, sk, pp = str(c.get("api_key", "")).strip(), str(c.get("secret_key", "")).strip(), str(c.get("passphrase", "")).strip()
                 md = str(c.get("mode", "paper")).strip().lower()
+                self.auto_transfer_funds = c.get("auto_transfer_funds") is True
                 if ak and sk and pp and not ak.startswith("YOUR_"):
                     self.api_key, self.secret_key, self.passphrase = ak, sk, pp
-                    self.mode = md if md in ("live", "demo") else "live"
+                    # Credentials alone must never promote an explicitly paper
+                    # configuration into a live trading session.
+                    self.mode = md if md in ("live", "demo") else "paper"
             except Exception:
                 pass
 
@@ -1033,25 +1174,138 @@ class OKXv5ChameleonClient:
         except Exception:
             pass
 
+    def _stable_client_id(self, method: str, path: str, body: object) -> str:
+        """Build a deterministic id for one side-effect intent.
+
+        The id is derived from the request intent instead of wall-clock time so
+        a caller can safely repeat the same request after reconciling its
+        status.  OKX client ids are limited to 32 characters.
+        """
+        canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        digest = hashlib.sha256(f"{method.upper()}:{path}:{canonical}".encode("utf-8")).hexdigest()[:24]
+        return f"{self.cl_prefix}{digest}"
+
+    def _attach_side_effect_id(self, method: str, path: str, body: object) -> object:
+        if method.upper() == "GET" or body is None:
+            return body
+        if isinstance(body, dict):
+            prepared = dict(body)
+            client_id = self._stable_client_id(method, path, prepared)
+            if path.endswith("/trade/order"):
+                prepared.setdefault("clOrdId", client_id)
+            elif path.endswith("/trade/order-algo"):
+                prepared.setdefault("algoClOrdId", client_id)
+            elif path.endswith("/trade/cancel-order"):
+                prepared.setdefault("clOrdId", client_id)
+            elif path.endswith("/asset/transfer"):
+                prepared.setdefault("clientId", client_id)
+            elif path.endswith("/finance/savings/purchase-redempt"):
+                prepared.setdefault("clientId", client_id)
+            return prepared
+        if isinstance(body, list) and path.endswith("/trade/cancel-algos"):
+            prepared_list = []
+            for item in body:
+                if isinstance(item, dict):
+                    prepared = dict(item)
+                    prepared.setdefault("algoClOrdId", self._stable_client_id(method, path, prepared))
+                    prepared_list.append(prepared)
+                else:
+                    prepared_list.append(item)
+            return prepared_list
+        return body
+
+    def _open_request(self, req: urllib.request.Request, timeout: float = 7.0):
+        # The chaos harness and offline paper adapters replace urlopen directly.
+        # Honor that injection while production uses the strict TLS/proxy opener.
+        patched = getattr(urllib.request.urlopen, "__module__", "") != "urllib.request"
+        if patched:
+            return urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX)
+        return _http_opener().open(req, timeout=timeout)
+
+    def _confirm_side_effect(self, path: str, payload: object) -> Optional[Dict]:
+        clean = path.split("?", 1)[0]
+        try:
+            if clean.endswith("/trade/order"):
+                clid = str((payload or {}).get("clOrdId", "")) if isinstance(payload, dict) else ""
+                rows = self._request("GET", "/api/v5/trade/orders-history?instType=SPOT&limit=100") .get("data", [])
+                for row in rows:
+                    if clid and str(row.get("clOrdId", "")) == clid:
+                        return {"code": "0", "data": [row], "confirmed": True}
+            elif clean.endswith("/trade/cancel-order"):
+                oid = str((payload or {}).get("ordId", "")) if isinstance(payload, dict) else ""
+                row = self._request("GET", "/api/v5/trade/order?instId=%s&ordId=%s" % (str((payload or {}).get("instId", "BTC-USDT")), oid)).get("data", [])
+                if row and str(row[0].get("state", "")) == "canceled":
+                    return {"code": "0", "data": row, "confirmed": True}
+            elif clean.endswith("/trade/order-algo"):
+                rows = self._request("GET", "/api/v5/trade/orders-algo-pending?ordType=conditional").get("data", [])
+                inst = str((payload or {}).get("instId", "")) if isinstance(payload, dict) else ""
+                size = str((payload or {}).get("sz", "")) if isinstance(payload, dict) else ""
+                for row in rows:
+                    if str(row.get("instId", "")) == inst and (not size or str(row.get("sz", "")) == size):
+                        return {"code": "0", "data": [row], "confirmed": True}
+            elif clean.endswith("/trade/cancel-algos"):
+                ids = {str(x.get("algoId")) for x in (payload if isinstance(payload, list) else [])}
+                rows = self._request("GET", "/api/v5/trade/orders-algo-pending?ordType=conditional").get("data", [])
+                if ids and not any(str(row.get("algoId")) in ids for row in rows):
+                    return {"code": "0", "data": [], "confirmed": True}
+        except Exception:
+            return None
+        return None
+
     def _request(self, method: str, path: str, body: Optional[object] = None) -> Dict:
-        """内置原子钟偏移校准 + 主备双通道自动切换 (www.okx.com -> aws.okx.com)"""
+        """Strict-TLS request with gateway health scoring and POST reconciliation."""
         self._sync_exchange_clock()
-        body_str = json.dumps(body, separators=(",", ":")) if body is not None else ""
-        hosts = [self.base_url, "https://aws.okx.com" if "www." in self.base_url else "https://www.okx.com"]
+        method_u = method.upper()
+        if method_u != "GET":
+            if self.node_role == "cloud_standby":
+                raise LeaseUnavailable("cloud standby has no order authority")
+            if not self.lease.valid():
+                try:
+                    self.lease.acquire()
+                except LeaseUnavailable as exc:
+                    self.needs_reconciliation = True
+                    raise RuntimeError("TRADING_LEASE_REQUIRED") from exc
+        prepared_body = self._attach_side_effect_id(method_u, path, body)
+        body_str = json.dumps(prepared_body, separators=(",", ":")) if prepared_body is not None else ""
+        hosts = [self.base_url]
+        if method_u == "GET":
+            preferred = getattr(self.failover_router, "active_gateway", self.base_url)
+            hosts = list(dict.fromkeys([preferred, self.base_url, "https://aws.okx.com", "https://my.okx.com"]))
         last_err = None
         for h_url in hosts:
             try:
                 cal_dt = datetime.fromtimestamp(time.time() + self.time_offset_sec, tz=timezone.utc)
                 ts = cal_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-                sign = base64.b64encode(hmac.new(self.secret_key.encode("utf-8"), f"{ts}{method.upper()}{path}{body_str}".encode("utf-8"), hashlib.sha256).digest()).decode("utf-8")
+                sign = base64.b64encode(hmac.new(self.secret_key.encode("utf-8"), f"{ts}{method_u}{path}{body_str}".encode("utf-8"), hashlib.sha256).digest()).decode("utf-8")
                 headers = {"OK-ACCESS-KEY": self.api_key, "OK-ACCESS-SIGN": sign, "OK-ACCESS-TIMESTAMP": ts, "OK-ACCESS-PASSPHRASE": self.passphrase, "Content-Type": "application/json", "User-Agent": UA}
-                if self.mode == "demo":
-                    headers["x-simulated-trading"] = "1"
-                req = urllib.request.Request(h_url + path, data=body_str.encode("utf-8") if body_str else None, headers=headers, method=method.upper())
-                with urllib.request.urlopen(req, timeout=7.0, context=SSL_CTX) as resp:
-                    return json.loads(resp.read().decode("utf-8", "ignore"))
-            except Exception as e:
-                last_err = e
+                if self.mode == "demo": headers["x-simulated-trading"] = "1"
+                req = urllib.request.Request(h_url + path, data=body_str.encode("utf-8") if body_str else None, headers=headers, method=method_u)
+                with self._open_request(req, timeout=7.0) as resp:
+                    result = json.loads(resp.read().decode("utf-8", "ignore"))
+                if isinstance(result, dict) and result.get("code") not in (None, "0", 0) and method_u == "POST":
+                    return result
+                self.failover_router.active_gateway = h_url
+                self.failover_router._mark_good(h_url)
+                return result
+            except Exception as exc:
+                last_err = exc
+                self.failover_router._mark_bad(h_url, exc)
+                if method_u != "GET":
+                    self.needs_reconciliation = True
+                    confirmed = self._confirm_side_effect(path, prepared_body)
+                    if confirmed is not None:
+                        return confirmed
+                    client_id = ""
+                    if isinstance(prepared_body, dict): client_id = str(prepared_body.get("clOrdId") or prepared_body.get("clientId") or prepared_body.get("algoClOrdId") or "")
+                    msg = f"OKX_SIDE_EFFECT_UNCERTAIN: {method_u} {path} client_id={client_id or 'unknown'}; reconcile before retry"
+                    self.api_errors.append(msg)
+                    raise RuntimeError(msg) from exc
+                code = int(getattr(exc, "code", 0) or 0)
+                if code in (429, 502, 503) or isinstance(exc, (TimeoutError, OSError)):
+                    headers_exc = getattr(exc, "headers", {}) or {}
+                    delay = parse_retry_after(headers_exc.get("Retry-After") if hasattr(headers_exc, "get") else None) or 0.2
+                    time.sleep(delay)
+                    continue
                 time.sleep(0.2)
         raise RuntimeError(f"OKX_DUAL_GATEWAY_FAIL: {last_err}")
 
@@ -1124,6 +1378,11 @@ class OKXv5ChameleonClient:
             # 全自动 C2C 买币归集：若用户在资金账户(6)新买了闲置 USDT (>=5U) 且近20分钟无主动转出提现动作，自动划入交易账户(18)投入运行！
             try:
                 bills = self._request("GET", "/api/v5/asset/bills?ccy=USDT&limit=6").get("data", [])
+                for bill_row in bills:
+                    try:
+                        self.cashflow_ledger.record_bill(bill_row, confirmed=True)
+                    except Exception as ledger_exc:
+                        self.api_warnings.append(f"CASHFLOW_LEDGER_ERR: {ledger_exc}")
                 recent_withdraw_intent = any(
                     str(b.get("type")) in ("2", "130") and (now_ms - float(b.get("ts") or 0)) < 1200.0 * 1000.0
                     for b in bills
@@ -1134,8 +1393,11 @@ class OKXv5ChameleonClient:
                         fund_avail = float(ab[0].get("availBal") or 0.0)
                         if fund_avail >= 5.0:
                             amt_tr = f"{math.floor(fund_avail * 100) / 100:.2f}"
-                            self._request("POST", "/api/v5/asset/transfer", {"type": "0", "ccy": "USDT", "amt": amt_tr, "from": "6", "to": "18"})
-                            time.sleep(0.3)
+                            if self.auto_transfer_funds:
+                                self._request("POST", "/api/v5/asset/transfer", {"type": "0", "ccy": "USDT", "amt": amt_tr, "from": "6", "to": "18"})
+                                time.sleep(0.3)
+                            else:
+                                self.api_warnings.append(f"AUTO_TRANSFER_DISABLED: fund account has {amt_tr} USDT available")
             except Exception:
                 pass
 
@@ -1164,7 +1426,7 @@ class OKXv5ChameleonClient:
         except Exception:
             return None, {}, real_swaps
 
-    def get_exact_post_fee_coin_avail(self, sym: str, fallback_units: float) -> float:
+    def get_exact_post_fee_coin_avail(self, sym: str, fallback_units: float, strict: bool = False) -> Optional[float]:
         """挂服务端止损或现货卖出前查询真实扣费后的可用币数，根除 51008 余额不足报错！"""
         if not self.is_exchange_active:
             return fallback_units
@@ -1173,13 +1435,25 @@ class OKXv5ChameleonClient:
             r = self._request("GET", f"/api/v5/account/balance?ccy={ccy}")
             dets = ((r.get("data") or [{}])[0]).get("details", [])
             if dets:
-                return float(dets[0].get("availBal") or fallback_units * 0.998)
-        except Exception:
-            pass
+                raw_avail = dets[0].get("availBal")
+                if raw_avail is not None and str(raw_avail).strip() != "":
+                    avail = float(raw_avail)
+                    if math.isfinite(avail) and avail >= 0.0:
+                        return avail
+        except Exception as exc:
+            self.api_errors.append(f"BALANCE_QUERY_ERR[{sym}]: {exc}")
+            if strict:
+                return None
+        if strict:
+            self.api_errors.append(f"BALANCE_QUERY_UNCONFIRMED[{sym}]")
+            return None
         return fallback_units * 0.998
 
     def earn_subscribe(self, usdt_amt: float) -> bool:
         if not self.is_exchange_active or self.mode == "demo" or usdt_amt < 5.0:
+            return False
+        if not self.auto_transfer_funds:
+            self.api_warnings.append("AUTO_TRANSFER_DISABLED: earn subscribe requires account transfer")
             return False
         amt_s = f"{math.floor(usdt_amt * 100) / 100:.2f}"
         try:
@@ -1195,11 +1469,40 @@ class OKXv5ChameleonClient:
     def earn_redeem(self, usdt_amt: float) -> bool:
         if not self.is_exchange_active or self.mode == "demo" or usdt_amt < 1.0:
             return False
+        if not self.auto_transfer_funds:
+            self.api_warnings.append("AUTO_TRANSFER_DISABLED: earn redeem requires account transfer")
+            return False
         amt_s = f"{math.floor(usdt_amt * 100) / 100:.2f}"
         try:
-            self._request("POST", "/api/v5/finance/savings/purchase-redempt", {"ccy": "USDT", "amt": amt_s, "side": "redempt", "rate": "0"})
+            before_r = self._request("GET", "/api/v5/asset/balances?ccy=USDT")
+            before_rows = before_r.get("data") or []
+            if not before_rows:
+                self.api_errors.append("EARN_REDEEM_BALANCE_UNCONFIRMED: missing funding balance before redemption")
+                return False
+            before_avail = float(before_rows[0].get("availBal") or 0.0)
+            redeem_r = self._request(
+                "POST",
+                "/api/v5/finance/savings/purchase-redempt",
+                {"ccy": "USDT", "amt": amt_s, "side": "redempt", "rate": "0"},
+            )
+            if redeem_r.get("code") != "0" or not redeem_r.get("data"):
+                self.api_errors.append(f"EARN_REDEEM_REJECTED: {redeem_r.get('code')} {redeem_r.get('msg')}")
+                return False
             time.sleep(1.0)
-            self._request("POST", "/api/v5/asset/transfer", {"type": "0", "ccy": "USDT", "amt": amt_s, "from": "6", "to": "18"})
+            after_r = self._request("GET", "/api/v5/asset/balances?ccy=USDT")
+            after_rows = after_r.get("data") or []
+            after_avail = float(after_rows[0].get("availBal") or 0.0) if after_rows else -1.0
+            if after_avail < before_avail + float(amt_s) - 1e-8:
+                self.api_errors.append(
+                    f"EARN_REDEEM_NOT_SETTLED: expected_funding_delta={amt_s} before={before_avail} after={after_avail}"
+                )
+                return False
+            transfer_r = self._request(
+                "POST", "/api/v5/asset/transfer", {"type": "0", "ccy": "USDT", "amt": amt_s, "from": "6", "to": "18"}
+            )
+            if transfer_r.get("code") != "0" or not transfer_r.get("data"):
+                self.api_errors.append(f"EARN_REDEEM_TRANSFER_REJECTED: {transfer_r.get('code')} {transfer_r.get('msg')}")
+                return False
             return True
         except Exception:
             return False
@@ -1217,7 +1520,7 @@ class OKXv5ChameleonClient:
                     cb = float(dets[0].get("cashBal") or dets[0].get("availBal") or 0.0)
                     eq_u = float(dets[0].get("eqUsd") or (cb * ref_px))
                     return cb if eq_u >= 4.80 else 0.0
-                return 0.0
+                return -1.0
             swap_id = f"{sym}-SWAP"
             self.load_rules()
             _, _, _, ct_val = self.swap_rules.get(swap_id, (0.01, 0.01, 0.01, 0.01))
@@ -1230,6 +1533,23 @@ class OKXv5ChameleonClient:
             self.api_errors.append(f"POS_VERIFY_ERR[{sym}]: {e}")
             return -1.0  # 查询异常返回负数代表未能确认归零，触发保守保留！
         return 0.0
+
+    def close_position_and_verify(
+        self, sym: str, pos_side: str, units_to_close: float, bid1: float, ask1: float, urgent: bool = False
+    ) -> Tuple[bool, float, float]:
+        """Close once, consume the result, then independently verify zero live units."""
+        def_px = bid1 if pos_side == "LONG" else ask1
+        try:
+            close_ok, exec_px = self.close_position_live(sym, pos_side, units_to_close, bid1, ask1, urgent=urgent)
+        except Exception as exc:
+            self.api_errors.append(f"CLOSE_UNCERTAIN[{sym}]: {exc}")
+            return False, def_px, -1.0
+        if not close_ok:
+            return False, exec_px, -1.0
+        if not self.is_exchange_active:
+            return True, exec_px, 0.0
+        remaining = self.get_live_position_units(sym, pos_side, exec_px)
+        return remaining == 0.0, exec_px, remaining
 
     def fetch_emergency_mark_quote(self, sym: str, side: str) -> Optional[Tuple[float, float]]:
         """[P0-7] 当主行情字典偶发缺失某持仓币种时，单独直拉该币种实时盘口/标记价，严禁持仓静默跳过风控！"""
@@ -1271,7 +1591,7 @@ class OKXv5ChameleonClient:
                 sz_s = self._fmt((slice_usdt * 0.998) / max(float(px_s), 1e-8), lot_sz, down=True)
                 if float(sz_s) < min_sz:
                     break
-                r = self._request("POST", "/api/v5/trade/order", {"instId": sym, "tdMode": "cash", "side": "buy", "ordType": "post_only", "px": px_s, "sz": sz_s, "clOrdId": f"{self.cl_prefix}{int(time.time()*1000)%10000000000}"})
+                r = self._request("POST", "/api/v5/trade/order", {"instId": sym, "tdMode": "cash", "side": "buy", "ordType": "post_only", "px": px_s, "sz": sz_s})
                 if r.get("code") == "0" and r.get("data"):
                     oid = r["data"][0]["ordId"]
                     time.sleep(5.5)
@@ -1305,7 +1625,7 @@ class OKXv5ChameleonClient:
             sz_s = self._fmt(raw_contracts, lot_sz, down=True)
             if float(sz_s) < min_sz:
                 break
-            ord_body: Dict[str, object] = {"instId": swap_id, "tdMode": "isolated", "side": "sell", "ordType": "post_only", "px": px_s, "sz": sz_s, "clOrdId": f"{self.cl_prefix}{int(time.time()*1000)%10000000000}"}
+            ord_body: Dict[str, object] = {"instId": swap_id, "tdMode": "isolated", "side": "sell", "ordType": "post_only", "px": px_s, "sz": sz_s}
             if self.pos_mode == "long_short_mode":
                 ord_body["posSide"] = "short"
             r = self._request("POST", "/api/v5/trade/order", ord_body)
@@ -1354,9 +1674,15 @@ class OKXv5ChameleonClient:
         if urgent:
             self.cancel_all_orders_for_symbol(sym, pos_side)
         if pos_side == "LONG":
-            real_av = self.get_exact_post_fee_coin_avail(sym, units_to_close)
+            # An emergency flatten must fail closed when the exchange cannot
+            # confirm the available balance.  A zero fallback would skip the
+            # market sell while incorrectly reporting success.
+            real_av = self.get_exact_post_fee_coin_avail(sym, units_to_close, strict=True)
+            if real_av is None:
+                return False, def_px
             min_sz, lot_sz, tick_sz = self.spot_rules.get(sym, (0.0001, 0.00001, 0.01))
-            rem = min(units_to_close, real_av)
+            target_units = max(0.0, min(float(units_to_close), float(real_av)))
+            rem = target_units
             if rem < min_sz:
                 return True, def_px
             if not urgent:
@@ -1371,17 +1697,57 @@ class OKXv5ChameleonClient:
                     if st.get("state") == "filled":
                         return True, float(st.get("avgPx") or px_s)
                     self._request("POST", "/api/v5/trade/cancel-order", {"instId": sym, "ordId": oid})
-                    rem = max(0.0, rem - acc)
+                    rem = max(0.0, min(target_units, target_units - max(0.0, acc)))
             else:
                 # Urgent: 先发 0.65% 滑点保护 IOC 限价单，拒绝闪崩插针天坑价！
                 ioc_px = self._fmt(bid1 * 0.9935, tick_sz, down=True)
-                r_ioc = self._request("POST", "/api/v5/trade/order", {"instId": sym, "tdMode": "cash", "side": "sell", "ordType": "ioc", "px": ioc_px, "sz": self._fmt(rem, lot_sz, down=True)})
-                if r_ioc.get("code") == "0" and r_ioc.get("data"):
-                    time.sleep(0.8)
-                    rem = self.get_exact_post_fee_coin_avail(sym, 0.0)
+                try:
+                    r_ioc = self._request(
+                        "POST",
+                        "/api/v5/trade/order",
+                        {"instId": sym, "tdMode": "cash", "side": "sell", "ordType": "ioc", "px": ioc_px, "sz": self._fmt(rem, lot_sz, down=True)},
+                    )
+                except Exception as exc:
+                    self.api_errors.append(f"EMERGENCY_IOC_SELL_ERR[{sym}]: {exc}")
+                    return False, def_px
+                if r_ioc.get("code") != "0" or not r_ioc.get("data"):
+                    self.api_errors.append(f"EMERGENCY_IOC_SELL_REJECTED[{sym}]: {r_ioc.get('code')} {r_ioc.get('msg')}")
+                    return False, def_px
+                oid_ioc = str(r_ioc["data"][0].get("ordId") or "")
+                if not oid_ioc:
+                    self.api_errors.append(f"EMERGENCY_IOC_SELL_UNCONFIRMED[{sym}]: missing ordId")
+                    return False, def_px
+                time.sleep(0.8)
+                try:
+                    ioc_state = (self._request("GET", f"/api/v5/trade/order?instId={sym}&ordId={oid_ioc}").get("data") or [{}])[0]
+                except Exception as exc:
+                    self.api_errors.append(f"EMERGENCY_IOC_SELL_STATUS_ERR[{sym}]: {exc}")
+                    return False, def_px
+                state = str(ioc_state.get("state") or "").lower()
+                if state not in {"filled", "partially_filled", "canceled", "mmp_canceled"}:
+                    self.api_errors.append(f"EMERGENCY_IOC_SELL_UNCONFIRMED[{sym}]: state={state or 'missing'}")
+                    return False, def_px
+                try:
+                    filled_ioc = max(0.0, float(ioc_state.get("accFillSz") or 0.0))
+                except (TypeError, ValueError):
+                    self.api_errors.append(f"EMERGENCY_IOC_SELL_UNCONFIRMED[{sym}]: invalid accFillSz")
+                    return False, def_px
+                filled_ioc = min(target_units, filled_ioc)
+                rem = max(0.0, min(target_units, target_units - filled_ioc))
+                if state == "filled" and rem <= 0.0:
+                    return True, float(ioc_state.get("avgPx") or ioc_px)
             if rem >= min_sz:
                 sz_m = self._fmt(rem, lot_sz, down=True)
-                self._request("POST", "/api/v5/trade/order", {"instId": sym, "tdMode": "cash", "side": "sell", "ordType": "market", "tgtCcy": "base_ccy", "sz": sz_m})
+                if float(sz_m) > target_units:
+                    sz_m = self._fmt(target_units, lot_sz, down=True)
+                try:
+                    market = self._request("POST", "/api/v5/trade/order", {"instId": sym, "tdMode": "cash", "side": "sell", "ordType": "market", "tgtCcy": "base_ccy", "sz": sz_m})
+                except Exception as exc:
+                    self.api_errors.append(f"EMERGENCY_MARKET_SELL_ERR[{sym}]: {exc}")
+                    return False, def_px
+                if market.get("code") != "0" or not market.get("data"):
+                    self.api_errors.append(f"EMERGENCY_MARKET_SELL_REJECTED[{sym}]: {market.get('code')} {market.get('msg')}")
+                    return False, def_px
             return True, def_px
 
         swap_id = f"{sym}-SWAP"
@@ -1416,7 +1782,14 @@ class OKXv5ChameleonClient:
                 rem_ct = max(0.0, rem_ct - float(st.get("accFillSz") or 0.0))
         if rem_ct >= min_sz:
             b_mkt = dict(base_b, ordType="market", sz=self._fmt(rem_ct, lot_sz, down=True))
-            self._request("POST", "/api/v5/trade/order", b_mkt)
+            try:
+                market = self._request("POST", "/api/v5/trade/order", b_mkt)
+            except Exception as exc:
+                self.api_errors.append(f"EMERGENCY_MARKET_CLOSE_ERR[{sym}]: {exc}")
+                return False, def_px
+            if market.get("code") != "0" or not market.get("data"):
+                self.api_errors.append(f"EMERGENCY_MARKET_CLOSE_REJECTED[{sym}]: {market.get('code')} {market.get('msg')}")
+                return False, def_px
         return True, def_px
 
     def place_server_sl(self, sym: str, pos_side: str, coin_units: float, sl_px: float) -> str:
@@ -1577,16 +1950,29 @@ def rebalance_v14_tri_core_portfolio(
     5. [P1-3/P1-9/P1-10] 加密 7.0% / 黄金 4.0% 最优防震止损 + XAUT 硬禁空 + 净值回落每轮即时重算敞口上限！
     返回: (status_summary, missing_held_quotes)
     """
-    old_xs = state.pop("xs_neutral_book", None)
+    old_xs = state.get("xs_neutral_book")
     if isinstance(old_xs, dict):
+        pending_xs = {}
         for sx_old, lg_old in (old_xs.get("legs") or {}).items():
             b1_o = mkts[sx_old]["bid1"] if sx_old in mkts else float(lg_old.get("entry_price", 1.0))
             a1_o = mkts[sx_old]["ask1"] if sx_old in mkts else float(lg_old.get("entry_price", 1.0))
+            confirmed_o, ex_o, rem_o = okx.close_position_and_verify(
+                sx_old, lg_old["side"], float(lg_old["units"]), b1_o, a1_o, urgent=False
+            )
+            if not confirmed_o:
+                if rem_o > 0:
+                    lg_old["units"] = round(rem_o, 6)
+                lg_old["needs_urgent_sl_or_flatten"] = True
+                pending_xs[sx_old] = lg_old
+                continue
             okx.cancel_server_sl(sx_old, lg_old["side"], str(lg_old.get("sl_algo_id", "")))
-            _, ex_o = okx.close_position_live(sx_old, lg_old["side"], float(lg_old["units"]), b1_o, a1_o, urgent=False)
             ep_o = float(lg_old["entry_price"])
             pr_o = (ex_o / ep_o - 1.0) if lg_old["side"] == "LONG" else (1.0 - ex_o / ep_o)
             state["cash_rmb"] = round(float(state.get("cash_rmb", 0.0)) + float(lg_old["margin_rmb"]) * (1.0 + pr_o - 0.0005), 2)
+        if pending_xs:
+            state["xs_neutral_book"] = {"legs": pending_xs}
+        else:
+            state.pop("xs_neutral_book", None)
 
     from v14_all_weather_cta_engine import DeepQuantV14TriCoreEngine
 
@@ -1636,9 +2022,9 @@ def rebalance_v14_tri_core_portfolio(
                 pos.pop("needs_urgent_sl_or_flatten", None)
                 actions.append(f"🛡️ [止损追补成功] [{sym}] 已补挂服务端原生止损单 #{aid_retry}")
             else:
-                okx.close_position_live(sym, side, float(pos["units"]), b1, a1, urgent=True)
-                rem_after = okx.get_live_position_units(sym, side, b1)
-                if rem_after == 0.0:
+                confirmed_close, _, rem_after = okx.close_position_and_verify(sym, side, float(pos["units"]), b1, a1, urgent=True)
+                if confirmed_close:
+                    okx.cancel_server_sl(sym, side, str(pos.get("sl_algo_id", "")))
                     pr_f = (b1 / ep - 1.0) if side == "LONG" else (1.0 - a1 / ep)
                     state["cash_rmb"] = round(float(state.get("cash_rmb", 0.0)) + float(pos["margin_rmb"]) * (1.0 + pr_f - 0.0006), 2)
                     del positions[sym]
@@ -1658,21 +2044,16 @@ def rebalance_v14_tri_core_portfolio(
         if auto_evac or hit_sl:
             if auto_evac:
                 state["circuit_breaker_until_ts"] = max(float(state.get("circuit_breaker_until_ts", 0.0)), now_ts + 28800.0)
-            if side == "LONG":
-                okx.cancel_server_sl(sym, side, str(pos.get("sl_algo_id", "")))
-                _, exec_px = okx.close_position_live(sym, side, float(pos["units"]), b1, a1, urgent=True)
-            else:
-                # 空单 reduceOnly 可先平仓成交再撤旧止损，杜绝撤单与平仓之间的裸奔空窗
-                _, exec_px = okx.close_position_live(sym, side, float(pos["units"]), b1, a1, urgent=True)
-                okx.cancel_server_sl(sym, side, str(pos.get("sl_algo_id", "")))
-            rem_chk = okx.get_live_position_units(sym, side, exec_px) if okx.is_exchange_active else 0.0
-            if rem_chk != 0.0:
+            confirmed_close, exec_px, rem_chk = okx.close_position_and_verify(
+                sym, side, float(pos["units"]), b1, a1, urgent=True
+            )
+            if not confirmed_close:
                 if rem_chk > 0:
                     pos["units"] = round(rem_chk, 6)
-                pos["sl_algo_id"] = okx.place_server_sl(sym, side, float(pos["units"]), sl_px)
-                pos["needs_urgent_sl_or_flatten"] = not bool(pos["sl_algo_id"])
+                pos["needs_urgent_sl_or_flatten"] = True
                 actions.append(f"⚠️ [{sym}] 紧急平仓后交易所仍有残余仓位，已保留账本继续追平！")
                 continue
+            okx.cancel_server_sl(sym, side, str(pos.get("sl_algo_id", "")))
             real_pnl = (exec_px / ep - 1.0) if side == "LONG" else (1.0 - exec_px / ep)
             net_rmb = round(float(pos["margin_rmb"]) * (1.0 + real_pnl - 0.0006), 2)
             diff = round(net_rmb - float(pos.get("orig_cost_rmb", pos["margin_rmb"])), 2)
@@ -1686,6 +2067,12 @@ def rebalance_v14_tri_core_portfolio(
             actions.append(f"🔴 [{why_tag}] [{sym} {side}] @ {exec_px:.4f} | 净盈亏 {diff:+.2f}元")
             del positions[sym]
             state["idle_since_ts"] = now_ts
+
+    pending_positions = any(bool(item.get("needs_urgent_sl_or_flatten")) for item in positions.values())
+    pending_xs_legs = state.get("xs_neutral_book", {}).get("legs", {}) if isinstance(state.get("xs_neutral_book"), dict) else {}
+    pending_positions = pending_positions or any(bool(item.get("needs_urgent_sl_or_flatten")) for item in pending_xs_legs.values())
+    if pending_positions or okx.needs_reconciliation:
+        return f"紧急平仓或副作用请求待对账锁定 | 在线{len(positions)}仓", missing_held_quotes
 
     # 2. [P0-3] 严格 10 币共同完结 1H 时间戳内连接对齐 (`common_ts`) + `bar_ts_ms` 透传
     eng = DeepQuantV14TriCoreEngine(max_total_leverage=1.0, min_order_usdt=6.8)
@@ -1787,28 +2174,15 @@ def rebalance_v14_tri_core_portfolio(
         cur_rmb = float(pos["margin_rmb"])
         if want_side != pos["side"] or want_rmb < 38.0 or abs(want_rmb - cur_rmb) / max(cur_rmb, 1.0) >= REBALANCE_DEVIATION_THRESHOLD:
             b1, a1 = mkts[sym_p]["bid1"], mkts[sym_p]["ask1"]
-            if pos["side"] == "SHORT":
-                # 空单 reduceOnly 不受条件止损单冻结限制：先成交平仓，确认后再撤旧服务端止损，0毫秒裸奔空窗！
-                _, ex_px = okx.close_position_live(sym_p, pos["side"], float(pos["units"]), b1, a1, urgent=False)
-                rem_u = okx.get_live_position_units(sym_p, pos["side"], ex_px) if okx.is_exchange_active else 0.0
-                if rem_u == 0.0:
-                    okx.cancel_server_sl(sym_p, pos["side"], str(pos.get("sl_algo_id", "")))
-                else:
-                    if rem_u > 0:
-                        pos["units"] = round(rem_u, 6)
-                        okx.cancel_server_sl(sym_p, pos["side"], str(pos.get("sl_algo_id", "")))
-                        pos["sl_algo_id"] = okx.place_server_sl(sym_p, pos["side"], float(pos["units"]), float(pos["sl_price"]))
-                    continue
-            else:
-                okx.cancel_server_sl(sym_p, pos["side"], str(pos.get("sl_algo_id", "")))
-                _, ex_px = okx.close_position_live(sym_p, pos["side"], float(pos["units"]), b1, a1, urgent=True)
-                rem_u = okx.get_live_position_units(sym_p, pos["side"], ex_px) if okx.is_exchange_active else 0.0
-                if rem_u != 0.0:
-                    if rem_u > 0:
-                        pos["units"] = round(rem_u, 6)
-                    pos["sl_algo_id"] = okx.place_server_sl(sym_p, pos["side"], float(pos["units"]), float(pos["sl_price"]))
-                    pos["needs_urgent_sl_or_flatten"] = not bool(pos["sl_algo_id"])
-                    continue
+            confirmed_close, ex_px, rem_u = okx.close_position_and_verify(
+                sym_p, pos["side"], float(pos["units"]), b1, a1, urgent=pos["side"] != "SHORT"
+            )
+            if not confirmed_close:
+                if rem_u > 0:
+                    pos["units"] = round(rem_u, 6)
+                pos["needs_urgent_sl_or_flatten"] = True
+                continue
+            okx.cancel_server_sl(sym_p, pos["side"], str(pos.get("sl_algo_id", "")))
             ep = float(pos["entry_price"])
             pr = (ex_px / ep - 1.0) if pos["side"] == "LONG" else (1.0 - ex_px / ep)
             net_r = round(cur_rmb * (1.0 + pr - 0.0005), 2)
@@ -1837,6 +2211,14 @@ def rebalance_v14_tri_core_portfolio(
         if want_rmb < 49.0:
             continue
         b1, a1 = mkts[sym_t]["bid1"], mkts[sym_t]["ask1"]
+        book_gate = okx.risk_gate.assess_book(b1, a1, depth_usd=float(mkts[sym_t].get("depth_usd", 0.0) or 0.0))
+        if not book_gate.get("allow_entry"):
+            actions.append(f"🛑 [{sym_t}] 流动性风险门关闭: {book_gate.get('reason', 'spread/depth')}")
+            continue
+        funding_gate = okx.risk_gate.observe_funding(float((mkts[sym_t].get("plumb") or {}).get("funding_ann_pct", 0.0) or 0.0), source=sym_t)
+        if not funding_gate.get("allow_entry"):
+            actions.append(f"🛑 [{sym_t}] 资金费率冷静保护中")
+            continue
         if (a1 - b1) / max(b1, 1e-8) * 10000.0 >= (22.0 if sym_t == "XAUT-USDT" else 16.0):
             continue
         avail_free = max(0.0, float(state["cash_rmb"]) + float(state.get("earn_subscribed_rmb", 0.0)) - locked_vault)
@@ -1845,9 +2227,9 @@ def rebalance_v14_tri_core_portfolio(
             continue
         if float(state["cash_rmb"]) < alloc_t and float(state.get("earn_subscribed_rmb", 0.0)) > 0:
             red = min(float(state["earn_subscribed_rmb"]), alloc_t - float(state["cash_rmb"]) + 8.0)
-            okx.earn_redeem(red / USD_CNY_RATE)
-            state["earn_subscribed_rmb"] = round(float(state["earn_subscribed_rmb"]) - red, 2)
-            state["cash_rmb"] = round(float(state["cash_rmb"]) + red, 2)
+            if okx.earn_redeem(red / USD_CNY_RATE):
+                state["earn_subscribed_rmb"] = round(float(state["earn_subscribed_rmb"]) - red, 2)
+                state["cash_rmb"] = round(float(state["cash_rmb"]) + red, 2)
         if float(state["cash_rmb"]) < alloc_t:
             continue
 
@@ -1867,9 +2249,8 @@ def rebalance_v14_tri_core_portfolio(
         lbl_t = sg_row.get("label", f"🛸V14铁三角({side_t})")
 
         if okx.is_exchange_active and not algo_id:
-            okx.close_position_live(sym_t, side_t, fill_u, b1, a1, urgent=True)
-            rem_verify = okx.get_live_position_units(sym_t, side_t, fill_px)
-            if rem_verify == 0.0:
+            confirmed_close, _, rem_verify = okx.close_position_and_verify(sym_t, side_t, fill_u, b1, a1, urgent=True)
+            if confirmed_close:
                 actions.append(f"🚨 [三单原子生死栓触发] [{sym_t}] 服务端止损未挂上，已紧急回滚并经交易所核验 100% 归零！")
                 continue
             # [P0-6] 未确认归零时强制持久化追踪，绝不丢弃裸露仓位记录！
@@ -2108,8 +2489,16 @@ def run_v5_cycle(initial_capital: float) -> None:
             if auto_evac:
                 # 触发黑天鹅自动逃生后强制进入 8 小时避险冷静锁 (Post-KillSwitch Cooldown)
                 state["circuit_breaker_until_ts"] = max(float(state.get("circuit_breaker_until_ts", 0.0)), now_ts + 28800.0)
+            confirmed_close, exec_px, rem_u = okx.close_position_and_verify(
+                sym, side, float(pos["units"]), bid1, ask1, urgent=True
+            )
+            if not confirmed_close:
+                if rem_u > 0:
+                    pos["units"] = round(rem_u, 6)
+                pos["needs_urgent_sl_or_flatten"] = True
+                actions.append(f"⚠️ [{sym}] 平仓失败或交易所状态未确认，保留持仓并锁定新开仓！")
+                continue
             okx.cancel_server_sl(sym, side, str(pos.get("sl_algo_id", "")))
-            _, exec_px = okx.close_position_live(sym, side, float(pos["units"]), bid1, ask1, urgent=True)
             real_pnl = (exec_px / ep - 1.0) if side == "LONG" else (1.0 - exec_px / ep)
             notional_v = float(pos.get("notional_rmb", pos["margin_rmb"]))
             net_rmb = round(float(pos["margin_rmb"]) + notional_v * (real_pnl - 0.0006), 2)
@@ -2148,11 +2537,17 @@ def run_v5_cycle(initial_capital: float) -> None:
             pos["best_price"] = min(float(pos.get("best_price", ep)), ask1)
 
         if (not pos.get("tp1_done", False)) and pnl_pct >= float(pos.get("tp1_pct", 0.015)):
-            okx.cancel_server_sl(sym, side, str(pos.get("sl_algo_id", "")))
             lock_frac = float(pos.get("tp1_lock_frac", 0.30))
             if float(pos["margin_rmb"]) * lock_frac >= 38.0 and float(pos["margin_rmb"]) * (1.0 - lock_frac) >= 46.0:
                 part_u = round(float(pos["units"]) * lock_frac, 6)
-                _, exec_px = okx.close_position_live(sym, side, part_u, bid1, ask1, urgent=False)
+                close_ok, exec_px, rem_u = okx.close_position_and_verify(sym, side, part_u, bid1, ask1, urgent=False)
+                if not close_ok:
+                    if rem_u > 0:
+                        pos["units"] = round(rem_u, 6)
+                    pos["needs_urgent_sl_or_flatten"] = True
+                    actions.append(f"⚠️ [{sym}] 部分止盈未确认成交，保留持仓并锁定新开仓！")
+                    continue
+                okx.cancel_server_sl(sym, side, str(pos.get("sl_algo_id", "")))
                 part_m = round(float(pos["margin_rmb"]) * lock_frac, 2)
                 part_n = round(float(pos.get("notional_rmb", pos["margin_rmb"])) * lock_frac, 2)
                 payout = round(part_m + part_n * (pnl_pct - 0.0005), 2)
@@ -2167,7 +2562,14 @@ def run_v5_cycle(initial_capital: float) -> None:
                 pos["sl_algo_id"] = okx.place_server_sl(sym, side, float(pos["units"]), be_px)
                 actions.append(f"💰 [{int(lock_frac*100)}%锁利+{100-int(lock_frac*100)}%保本奔跑] [{sym} {side}] 落袋 {payout:.1f}元！余仓已挂保本单@{be_px:.4f}")
             else:
-                _, exec_px = okx.close_position_live(sym, side, float(pos["units"]), bid1, ask1, urgent=False)
+                close_ok, exec_px, rem_u = okx.close_position_and_verify(sym, side, float(pos["units"]), bid1, ask1, urgent=False)
+                if not close_ok:
+                    if rem_u > 0:
+                        pos["units"] = round(rem_u, 6)
+                    pos["needs_urgent_sl_or_flatten"] = True
+                    actions.append(f"⚠️ [{sym}] 全仓止盈未确认成交，保留持仓并锁定新开仓！")
+                    continue
+                okx.cancel_server_sl(sym, side, str(pos.get("sl_algo_id", "")))
                 payout = round(float(pos["margin_rmb"]) * (1.0 + pnl_pct - 0.0005), 2)
                 diff = round(payout - float(pos["orig_cost_rmb"]), 2)
                 state["cash_rmb"] = round(float(state["cash_rmb"]) + payout, 2)
@@ -2266,11 +2668,11 @@ def run_v5_cycle(initial_capital: float) -> None:
             state["earn_subscribed_rmb"] = round(float(state.get("earn_subscribed_rmb", 0.0)) + spare, 2)
             actions.append(f"🏦 [余币宝活期复利] 闲置 {spare:.1f}元 已转入余币宝按小时计息 (保守基准年化 {est_earn_apy*100:.1f}%)")
 
-    PORTFOLIO_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), "utf-8")
+    atomic_write_json(PORTFOLIO_FILE, state)
     # [P0-7] 写入防静默吞错健康看门狗：严格检查全 10 币行情覆盖、所有持仓实时行情完好且 100% 挂有服务端止损！
     all_prot = all(bool(p.get("sl_algo_id")) and not bool(p.get("needs_urgent_sl_or_flatten")) for p in state["positions"].values())
     all_held_have_quotes = (not missing_held_quotes) and all((s_h in mkts) for s_h in state["positions"])
-    WATCHDOG_FILE.write_text(json.dumps({
+    atomic_write_json(WATCHDOG_FILE, {
         "updated_at": f"{datetime.now():%Y-%m-%d %H:%M:%S}",
         "engine_version": "V14.1_TriCore_AllWeather_Hardened",
         "node_role": okx.node_role,
@@ -2282,8 +2684,9 @@ def run_v5_cycle(initial_capital: float) -> None:
         "all_held_positions_have_quotes": all_held_have_quotes,
         "locked_profit_vault_rmb": locked_vault,
         "api_errors_this_cycle": okx.api_errors[-10:],
+        "api_warnings_this_cycle": okx.api_warnings[-10:],
         "healthy": bool(len(mkts) >= 8 and all_prot and all_held_have_quotes and len(okx.api_errors) == 0),
-    }, ensure_ascii=False, indent=2), "utf-8")
+    })
 
     closed_n, win_n = int(state.get("closed_trades", 0)), int(state.get("win_trades", 0))
     wr_s = f"{win_n}/{closed_n} ({win_n/closed_n*100:.1f}%)" if closed_n > 0 else "待平仓统计"

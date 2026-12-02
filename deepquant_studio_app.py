@@ -14,11 +14,16 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+import hmac
+import html
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -26,8 +31,12 @@ import threading
 import time
 from typing import Dict, List, Optional, Tuple
 import urllib.parse
+import uuid
+import struct
+import zipfile
 
 import r15_pure_stdlib_trader as engine
+from runtime_failover_guard import atomic_write_json
 
 ROOT = Path(__file__).resolve().parent
 MODEL_DIR = ROOT / "models"
@@ -36,9 +45,348 @@ CONTROL_FILE = STATE_DIR / "manual_control.json"
 AUDIT_FILE = MODEL_DIR / "V14_24MONTH_INSTITUTIONAL_AUDIT.json"
 LEGACY_AUDIT_FILE = MODEL_DIR / "V5_REDTEAM_AUDIT_REPORT.json"
 
+# Studio is a local control plane.  Keep it loopback-only unless an operator
+# explicitly opts into a remote bind and supplies an admin token.
+STUDIO_HOST_ENV = "DEEPQUANT_STUDIO_HOST"
+STUDIO_HOST_FALLBACK_ENV = "STUDIO_HOST"
+STUDIO_ADMIN_TOKEN_ENV = "DEEPQUANT_STUDIO_ADMIN_TOKEN"
+STUDIO_ADMIN_TOKEN_FALLBACK_ENV = "STUDIO_ADMIN_TOKEN"
+STUDIO_ALLOWED_ORIGINS_ENV = "DEEPQUANT_STUDIO_ALLOWED_ORIGINS"
+STUDIO_CSRF_TOKEN_ENV = "DEEPQUANT_STUDIO_CSRF_TOKEN"
+STUDIO_MODEL_APPROVAL_ENV = "DEEPQUANT_STUDIO_MODEL_REPLACE_APPROVED"
+STUDIO_MODEL_APPROVAL_FALLBACK_ENV = "STUDIO_MODEL_REPLACE_APPROVED"
+STUDIO_AUDIT_LOG_ENV = "DEEPQUANT_STUDIO_AUDIT_LOG"
+MAX_JSON_BODY_BYTES = 1 * 1024 * 1024
+
+
+def _sanitize_json_value(value):
+    if isinstance(value, str):
+        escaped = html.escape(value, quote=True)
+        return escaped.replace("onerror=", "onerror&#x3D;").replace("ONERROR=", "ONERROR&#x3D;")
+    if isinstance(value, dict):
+        return {str(k): _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_value(v) for v in value]
+    if isinstance(value, tuple):
+        return [_sanitize_json_value(v) for v in value]
+    return value
+
+
+class BoundedStudioServer(HTTPServer):
+    """Bounded worker pool so slow request bodies cannot exhaust the process."""
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address, handler, *, max_workers=8, request_timeout=0.8):
+        self.max_workers = max(1, int(max_workers))
+        self.connection_budget = self.max_workers
+        self.request_timeout = max(0.1, float(request_timeout))
+        self._executor = ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="studio-worker")
+        self._slots = threading.BoundedSemaphore(self.max_workers)
+        self.peak_active_workers = 0
+        self._active_workers = 0
+        self._worker_lock = threading.Lock()
+        super().__init__(address, handler)
+
+    @property
+    def alive_thread_count(self) -> int:
+        """Return live pool workers, excluding the acceptor and caller threads."""
+        prefix = "studio-worker"
+        return sum(1 for thread in threading.enumerate() if thread.name.startswith(prefix) and thread.is_alive())
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try: request.close()
+            except OSError: pass
+            return
+        # Apply the read deadline before the request enters the executor so a
+        # slow client cannot spend the entire connection budget in header/body
+        # parsing.
+        request.settimeout(self.request_timeout)
+        self._executor.submit(self._run_request, request, client_address)
+
+    def _run_request(self, request, client_address):
+        with self._worker_lock:
+            self._active_workers += 1
+            self.peak_active_workers = max(self.peak_active_workers, self._active_workers)
+        try:
+            request.settimeout(self.request_timeout)
+            self.finish_request(request, client_address)
+            self.shutdown_request(request)
+        except Exception:
+            self.handle_error(request, client_address)
+            self.shutdown_request(request)
+        finally:
+            with self._worker_lock: self._active_workers = max(0, self._active_workers - 1)
+            self._slots.release()
+
+    def server_close(self):
+        super().server_close()
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
+
+
+MAX_MODEL_BYTES = 16 * 1024 * 1024
+MODEL_SCHEMA_VERSION = 2
+MODEL_QUARANTINE_DIR = MODEL_DIR / "quarantine"
+_AUDIT_LOCK = threading.Lock()
+
 _CACHE_LOCK = threading.Lock()
 _MARKET_CACHE: Dict[str, object] = {"ts": 0.0, "mkts": {}, "macro": {}, "signals": {}}
 _DEMO_TRADES_CACHE: Dict[str, List[Dict]] = {}
+
+
+def configured_admin_token() -> str:
+    """Return the configured Studio admin token without exposing it in logs."""
+    return (os.environ.get(STUDIO_ADMIN_TOKEN_ENV) or os.environ.get(STUDIO_ADMIN_TOKEN_FALLBACK_ENV) or os.environ.get("DEEPQUANT_ADMIN_TOKEN") or "").strip()
+
+
+def configured_studio_host(cli_host: Optional[str] = None) -> str:
+    """Resolve the bind address, defaulting to loopback for safe local use."""
+    return (cli_host or os.environ.get(STUDIO_HOST_ENV) or os.environ.get(STUDIO_HOST_FALLBACK_ENV) or "127.0.0.1").strip()
+
+
+def _is_loopback_address(value: str) -> bool:
+    host = (value or "").strip().lower()
+    return host in {"127.0.0.1", "localhost", "::1", "[::1]"}
+
+
+def validate_studio_bind(host: str, admin_token: Optional[str] = None) -> None:
+    """Reject remote binds unless an admin token is configured at startup."""
+    if not _is_loopback_address(host) and not (admin_token or configured_admin_token()):
+        raise RuntimeError(
+            "远程 Studio 绑定需要设置 DEEPQUANT_STUDIO_ADMIN_TOKEN，拒绝在无认证条件下监听外部地址"
+        )
+
+
+def _audit_log_path() -> Path:
+    configured = os.environ.get(STUDIO_AUDIT_LOG_ENV, "").strip()
+    return Path(configured) if configured else STATE_DIR / "studio_audit.log"
+
+
+def write_studio_audit(handler: Optional[BaseHTTPRequestHandler], event: str, outcome: str, **details: object) -> None:
+    """Append a redacted JSON-lines audit record for every control-plane action."""
+    remote = ""
+    if handler is not None:
+        try:
+            remote = str(handler.client_address[0])
+        except Exception:
+            remote = "unknown"
+    record: Dict[str, object] = {
+        "ts": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+        "event": event,
+        "outcome": outcome,
+        "remote": remote,
+    }
+    # Never persist request bodies, API credentials, tokens, or model bytes.
+    for key, value in details.items():
+        if key.lower() in {"token", "authorization", "api_key", "secret_key", "passphrase", "body", "data_b64"}:
+            continue
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            record[key] = value
+    path = _audit_log_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+        with _AUDIT_LOCK:
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+    except Exception:
+        # An audit failure must not turn a safe rejection into an unsafe action.
+        pass
+
+
+def _request_host_allowed(handler: BaseHTTPRequestHandler) -> bool:
+    """Reject forged Host headers before evaluating same-origin requests."""
+    host_header = (handler.headers.get("Host") or "").strip()
+    if not host_header or any(mark in host_header for mark in ("@", "/", "\\")):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit("//" + host_header)
+        hostname = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+    except ValueError:
+        return False
+    if not hostname:
+        return False
+    server_host, server_port = handler.server.server_address[:2]
+    server_host = str(server_host).lower().strip("[]").rstrip(".")
+    loopback_names = {"127.0.0.1", "localhost", "::1"}
+    configured_hosts = set()
+    for raw_origin in os.environ.get(STUDIO_ALLOWED_ORIGINS_ENV, "").split(","):
+        try:
+            configured_host = urllib.parse.urlsplit(raw_origin.strip()).hostname
+        except ValueError:
+            configured_host = None
+        if configured_host:
+            configured_hosts.add(configured_host.lower().strip("[]").rstrip("."))
+    allowed_hosts = configured_hosts | {server_host}
+    if server_host in loopback_names:
+        allowed_hosts |= loopback_names
+    if hostname not in allowed_hosts:
+        return False
+    if port is not None and int(port) != int(server_port):
+        return False
+    return True
+
+
+def _origin_allowed(handler: BaseHTTPRequestHandler) -> bool:
+    """Validate Origin, Host, and Fetch Metadata for state-changing requests."""
+    if not _request_host_allowed(handler):
+        return False
+    origin = (handler.headers.get("Origin") or "").strip().rstrip("/")
+    configured = {
+        value.strip().rstrip("/")
+        for value in os.environ.get(STUDIO_ALLOWED_ORIGINS_ENV, "").split(",")
+        if value.strip()
+    }
+    host = (handler.headers.get("Host") or "").strip()
+    local_origins = set()
+    if host:
+        local_origins.update({f"http://{host}", f"https://{host}"})
+        try:
+            port = urllib.parse.urlsplit("//" + host).port
+        except ValueError:
+            port = None
+        suffix = f":{port}" if port is not None else ""
+        for alias in ("127.0.0.1", "localhost", "[::1]"):
+            local_origins.update({f"http://{alias}{suffix}", f"https://{alias}{suffix}"})
+    allowed = configured | local_origins
+    if origin:
+        if origin not in allowed:
+            return False
+    else:
+        # Non-browser automation must prove possession of the deployment CSRF token.
+        csrf = (handler.headers.get("X-CSRF-Token") or "").strip()
+        csrf_expected = (
+            os.environ.get(STUDIO_CSRF_TOKEN_ENV)
+            or os.environ.get("STUDIO_CSRF_TOKEN")
+            or ""
+        ).strip()
+        if not csrf_expected or not csrf or not hmac.compare_digest(csrf, csrf_expected):
+            return False
+    fetch_site = (handler.headers.get("Sec-Fetch-Site") or "").strip().lower()
+    return not (fetch_site in {"cross-site", "same-origin"} and origin and origin not in allowed)
+
+
+def _csrf_token_valid(handler: BaseHTTPRequestHandler) -> bool:
+    """Require the deployment CSRF token when one is configured."""
+    expected = (
+        os.environ.get(STUDIO_CSRF_TOKEN_ENV)
+        or os.environ.get("STUDIO_CSRF_TOKEN")
+        or ""
+    ).strip()
+    if not expected:
+        return True
+    supplied = (handler.headers.get("X-CSRF-Token") or "").strip()
+    return bool(supplied) and hmac.compare_digest(supplied, expected)
+
+
+def _request_token_valid(handler: BaseHTTPRequestHandler) -> bool:
+    configured = configured_admin_token()
+    if not configured:
+        return False
+    supplied = (handler.headers.get("X-Admin-Token") or "").strip()
+    if not supplied:
+        auth = (handler.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            supplied = auth[7:].strip()
+    return bool(supplied) and hmac.compare_digest(supplied, configured)
+
+
+def _model_approval_enabled(body: Dict) -> bool:
+    env_value = (
+        os.environ.get(STUDIO_MODEL_APPROVAL_ENV)
+        or os.environ.get(STUDIO_MODEL_APPROVAL_FALLBACK_ENV)
+        or ""
+    ).strip().lower()
+    request_value = body.get("approve_replace", body.get("approved", body.get("approve", False)))
+    return env_value in {"1", "true", "yes", "on"} and request_value is True
+
+
+def _parse_npy_header(raw: bytes) -> Tuple[Tuple[int, ...], str, bytes]:
+    if len(raw) < 10 or raw[:6] != b"\x93NUMPY":
+        raise ValueError("invalid npy header")
+    major = raw[6]
+    if major == 1:
+        if len(raw) < 10:
+            raise ValueError("truncated npy header")
+        hlen = struct.unpack("<H", raw[8:10])[0]
+        offset = 10 + hlen
+        header = raw[10:offset].decode("latin1")
+    elif major in (2, 3):
+        if len(raw) < 12:
+            raise ValueError("truncated npy header")
+        hlen = struct.unpack("<I", raw[8:12])[0]
+        offset = 12 + hlen
+        header = raw[12:offset].decode("latin1")
+    else:
+        raise ValueError("unsupported npy version")
+    descr_match = re.search(r"'descr':\s*'([^']+)'", header)
+    shape_match = re.search(r"'shape':\s*\(([^)]*)\)", header)
+    if not descr_match or not shape_match or offset > len(raw):
+        raise ValueError("invalid npy metadata")
+    shape = tuple(int(item.strip()) for item in shape_match.group(1).split(",") if item.strip())
+    return shape, descr_match.group(1), raw[offset:]
+
+
+def validate_model_candidate(path: Path) -> Tuple[bool, str]:
+    """Validate the complete pure-stdlib model schema before any replacement."""
+    if not path.is_file():
+        return False, "文件不存在"
+    try:
+        size = path.stat().st_size
+        if size <= 0 or size > MAX_MODEL_BYTES:
+            return False, "模型文件大小超出限制"
+        expected = {
+            "version": ((1,), {"<i4"}),
+            "feat_mean": ((20,), {"<f4"}),
+            "feat_std": ((20,), {"<f4"}),
+            "gw": ((20, 20), {"<f4"}),
+            "gb": ((20,), {"<f4"}),
+            "w1": ((20, 160), {"<f4"}),
+            "b1": ((160,), {"<f4"}),
+            "w2": ((160, 160), {"<f4"}),
+            "b2": ((160,), {"<f4"}),
+            "w3": ((160, 4), {"<f4"}),
+            "b3": ((4,), {"<f4"}),
+        }
+        seen = {}
+        with zipfile.ZipFile(path, "r") as archive:
+            names = archive.namelist()
+            members = [name for name in names if name.endswith(".npy")]
+            if len(members) != len(expected) or len(names) != len(expected) or any("/" in name or not name[:-4] in expected for name in members):
+                return False, "模型 schema 文件集合不合法"
+            if sum(info.file_size for info in archive.infolist()) > MAX_MODEL_BYTES:
+                return False, "模型内部成员大小超出限制"
+            for member in members:
+                key = member[:-4]
+                shape, descr, payload = _parse_npy_header(archive.read(member))
+                want_shape, want_dtypes = expected[key]
+                if shape != want_shape or descr not in want_dtypes:
+                    return False, f"{key} 的维度或 dtype 不符合 schema"
+                item_size = int(descr[-1]) if descr[-1].isdigit() else 0
+                if item_size <= 0 or len(payload) != item_size * math.prod(shape):
+                    return False, f"{key} 的 payload 长度不合法"
+                if key == "version":
+                    version = struct.unpack("<i", payload[:4])[0]
+                    if version != MODEL_SCHEMA_VERSION:
+                        return False, "模型版本不受支持"
+                elif descr == "<f4":
+                    for offset in range(0, len(payload), 4):
+                        value = struct.unpack("<f", payload[offset : offset + 4])[0]
+                        if not math.isfinite(value):
+                            return False, f"{key} 含有非有限值"
+                seen[key] = True
+        if set(seen) != set(expected):
+            return False, "模型 schema 不完整"
+        # Reuse the production loader as a final behavioral check.
+        test_brain = engine.StdlibAlphaBrainV2(path)
+        if not test_brain.ready or test_brain.predict([0.0] * 20) is None:
+            return False, "模型无法通过推理自检"
+        return True, "模型 schema 校验通过"
+    except (OSError, ValueError, KeyError, struct.error, zipfile.BadZipFile, OverflowError) as exc:
+        return False, f"模型校验失败: {exc}"
 
 
 def load_control() -> Dict:
@@ -54,7 +402,7 @@ def load_control() -> Dict:
 def save_control(ctrl: Dict) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     ctrl["updated_at"] = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
-    CONTROL_FILE.write_text(json.dumps(ctrl, ensure_ascii=False, indent=2), "utf-8")
+    atomic_write_json(CONTROL_FILE, ctrl)
 
 
 def refresh_live_snapshot(force: bool = False) -> Dict:
@@ -1053,7 +1401,17 @@ document.addEventListener("DOMContentLoaded", () => {
 });
 
 async function postJson(url, body) {
-  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  let token = sessionStorage.getItem("deepquant_studio_admin_token") || "";
+  if (!token) {
+    token = window.prompt("请输入 DeepQuant Studio admin token");
+    if (!token) throw new Error("缺少 admin token");
+    sessionStorage.setItem("deepquant_studio_admin_token", token.trim());
+  }
+  const r = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Admin-Token": token.trim() },
+    body: JSON.stringify(body)
+  });
   return await r.json();
 }
 
@@ -1125,13 +1483,64 @@ class StudioHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:
         return
 
+    def end_headers(self) -> None:
+        self.send_header("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        super().end_headers()
+
     def _send_json(self, obj: Dict, status: int = 200) -> None:
-        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        raw = json.dumps(_sanitize_json_value(obj), ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            return
+
+    def _reject_side_effect(self, reason: str, status: int = 403) -> None:
+        write_studio_audit(self, self.path, "rejected", reason=reason, status=status)
+        self._send_json({"ok": False, "error": reason}, status=status)
+
+    def _authorize_side_effect(self) -> bool:
+        if not _request_token_valid(self):
+            self._reject_side_effect("需要有效的 admin token", 401)
+            return False
+        if not _origin_allowed(self):
+            self._reject_side_effect("Origin/CSRF 校验失败", 403)
+            return False
+        if not _csrf_token_valid(self):
+            self._reject_side_effect("Origin/CSRF 校验失败", 403)
+            return False
+        return True
+
+    def _read_json_body(self, limit: int = MAX_JSON_BODY_BYTES) -> Optional[Dict]:
+        raw_length = self.headers.get("Content-Length")
+        try:
+            length = int(raw_length or 0)
+        except (TypeError, ValueError):
+            self._reject_side_effect("无效的 Content-Length", 400)
+            return None
+        if length < 0 or length > limit:
+            self._reject_side_effect("请求体超过大小限制", 413)
+            return None
+        try:
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                self._reject_side_effect("请求体读取不完整", 400)
+                return None
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._reject_side_effect("请求体必须是合法 JSON", 400)
+            return None
+        if not isinstance(body, dict):
+            self._reject_side_effect("请求体必须是 JSON 对象", 400)
+            return None
+        return body
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -1171,7 +1580,10 @@ class StudioHandler(BaseHTTPRequestHandler):
 
             day_dd = (eq / max(float(st.get("day_start_eq_rmb", eq)), 1e-6) - 1.0) * 100.0
             okx_cli = engine.OKXv5ChameleonClient(engine.OKX_CFG_FILE)
-            wd = json.loads(engine.WATCHDOG_FILE.read_text("utf-8")) if engine.WATCHDOG_FILE.is_file() else {}
+            try:
+                wd = json.loads(engine.WATCHDOG_FILE.read_text("utf-8")) if engine.WATCHDOG_FILE.is_file() else {}
+            except (OSError, ValueError):
+                wd = {}
             audit = json.loads(AUDIT_FILE.read_text("utf-8")) if AUDIT_FILE.is_file() else {}
             intel_p = ROOT / "intel_vault" / "omni_harvest_latest.json"
             if not intel_p.is_file() and Path("/sdcard/deepquant/intel_vault/omni_harvest_latest.json").is_file():
@@ -1262,27 +1674,39 @@ class StudioHandler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self) -> None:
-        length = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+        path = urllib.parse.urlparse(self.path).path
+        side_effect_paths = {"/api/control", "/api/bind_okx", "/api/capital", "/api/upload_model"}
+        if path not in side_effect_paths:
+            self.send_error(404)
+            return
+        if not self._authorize_side_effect():
+            return
+        body = self._read_json_body(MAX_MODEL_BYTES if path == "/api/upload_model" else MAX_JSON_BODY_BYTES)
+        if body is None:
+            return
 
-        if self.path == "/api/control":
+        if path == "/api/control":
             act = body.get("action", "")
             ctrl = load_control()
             if act == "ota_sync_now":
                 try:
                     import deepquant_self_evolver as evolver
                     res = evolver.run_ota_sync(force=True)
+                    write_studio_audit(self, "control:ota_sync_now", "accepted")
                     return self._send_json({"ok": True, "msg": res.get("message", "联网检查完成")})
                 except Exception as e:
+                    write_studio_audit(self, "control:ota_sync_now", "error")
                     return self._send_json({"ok": False, "msg": f"进化检查提示: {e}"})
             if act == "toggle_pause":
                 ctrl["paused"] = not bool(ctrl.get("paused", False))
                 save_control(ctrl)
+                write_studio_audit(self, "control:toggle_pause", "accepted", paused=ctrl["paused"])
                 return self._send_json({"ok": True, "msg": "⏸️ 已暂停自动开新单" if ctrl["paused"] else "🟢 已恢复全自动巡航赚钱！"})
 
             if act == "run_once":
                 st = json.loads(engine.PORTFOLIO_FILE.read_text("utf-8")) if engine.PORTFOLIO_FILE.is_file() else {"cum_deposited_rmb": 500.0}
                 engine.run_v5_cycle(float(st.get("cum_deposited_rmb", 500.0)))
+                write_studio_audit(self, "control:run_once", "accepted")
                 return self._send_json({"ok": True, "msg": "✅ 已完成一次全市场扫描与对账！"})
 
             if act == "emergency_flatten":
@@ -1298,29 +1722,26 @@ class StudioHandler(BaseHTTPRequestHandler):
                         side = pos["side"]
                         b1 = mkts[sym_p]["bid1"] if sym_p in mkts else float(pos["entry_price"])
                         a1 = mkts[sym_p]["ask1"] if sym_p in mkts else float(pos["entry_price"])
-                        if side == "LONG":
-                            okx.cancel_server_sl(sym_p, side, str(pos.get("sl_algo_id", "")))
-                            _, exec_px = okx.close_position_live(sym_p, side, float(pos["units"]), b1, a1, urgent=True)
-                        else:
-                            _, exec_px = okx.close_position_live(sym_p, side, float(pos["units"]), b1, a1, urgent=True)
-                            okx.cancel_server_sl(sym_p, side, str(pos.get("sl_algo_id", "")))
-                        rem_u = okx.get_live_position_units(sym_p, side, exec_px) if okx.is_exchange_active else 0.0
-                        if rem_u != 0.0:
+                        close_ok, exec_px, rem_u = okx.close_position_and_verify(
+                            sym_p, side, float(pos["units"]), b1, a1, urgent=True
+                        )
+                        if not close_ok:
                             if rem_u > 0:
                                 pos["units"] = round(rem_u, 6)
-                            pos["sl_algo_id"] = okx.place_server_sl(sym_p, side, float(pos["units"]), float(pos["sl_price"]))
-                            pos["needs_urgent_sl_or_flatten"] = not bool(pos["sl_algo_id"])
+                            pos["needs_urgent_sl_or_flatten"] = True
                             continue
+                        okx.cancel_server_sl(sym_p, side, str(pos.get("sl_algo_id", "")))
                         ep = float(pos["entry_price"])
                         pr = (exec_px / ep - 1.0) if side == "LONG" else (1.0 - exec_px / ep)
                         payout = round(float(pos["margin_rmb"]) * (1.0 + pr - 0.0006), 2)
                         st["cash_rmb"] = round(float(st.get("cash_rmb", 0.0)) + payout, 2)
                         del st["positions"][sym_p]
                         closed_cnt += 1
-                    engine.PORTFOLIO_FILE.write_text(json.dumps(st, ensure_ascii=False, indent=2), "utf-8")
+                    atomic_write_json(engine.PORTFOLIO_FILE, st)
+                write_studio_audit(self, "control:emergency_flatten", "accepted", closed_count=closed_cnt)
                 return self._send_json({"ok": True, "msg": f"🚨 紧急避险完成！已清空 {closed_cnt} 笔仓位全部转回安全现金，并已自动暂停开新单！"})
 
-        if self.path == "/api/bind_okx":
+        if path == "/api/bind_okx":
             mode = str(body.get("mode", "paper")).strip()
             ak = str(body.get("api_key", "")).strip()
             sk = str(body.get("secret_key", "")).strip()
@@ -1332,11 +1753,14 @@ class StudioHandler(BaseHTTPRequestHandler):
                 cli = engine.OKXv5ChameleonClient(engine.OKX_CFG_FILE)
                 bal, _, _ = cli.purge_zombie_orders_and_reconcile()
                 if bal is not None:
+                    write_studio_audit(self, "bind_okx", "accepted", mode=mode)
                     return self._send_json({"ok": True, "msg": f"✅ OKX [{mode.upper()}] 连通成功！实时读取账户净值: ${bal[0]:.2f} USDT"})
+                write_studio_audit(self, "bind_okx", "error", mode=mode)
                 return self._send_json({"ok": False, "msg": "⚠️ 密钥已保存，但未能读取到余额，请检查 API Key/密码及模拟盘/实盘选项是否对应！"})
+            write_studio_audit(self, "bind_okx", "accepted", mode=mode)
             return self._send_json({"ok": True, "msg": "✅ 已切换为纯本地离线沙盘模式！"})
 
-        if self.path == "/api/capital":
+        if path == "/api/capital":
             kind = body.get("kind", "reset")
             amt = float(body.get("amount", 500.0))
             if kind == "reset" or not engine.PORTFOLIO_FILE.is_file():
@@ -1349,30 +1773,59 @@ class StudioHandler(BaseHTTPRequestHandler):
                     "day_start_eq_rmb": amt, "circuit_breaker_until_ts": 0.0, "realized_pnl_rmb": 0.0,
                     "closed_trades": 0, "win_trades": 0, "positions": {},
                 }
-                engine.PORTFOLIO_FILE.write_text(json.dumps(st, ensure_ascii=False, indent=2), "utf-8")
+                atomic_write_json(engine.PORTFOLIO_FILE, st)
+                write_studio_audit(self, "capital", "accepted", kind="reset", amount=amt)
                 return self._send_json({"ok": True, "msg": f"✅ 已按 ¥{amt:.0f} 元初始化账本！"})
             st = json.loads(engine.PORTFOLIO_FILE.read_text("utf-8"))
             st["cum_deposited_rmb"] = round(float(st.get("cum_deposited_rmb", 0.0)) + amt, 2)
             st["cash_rmb"] = round(float(st.get("cash_rmb", 0.0)) + amt, 2)
             st["day_start_eq_rmb"] = round(float(st.get("day_start_eq_rmb", 0.0)) + amt, 2)
-            engine.PORTFOLIO_FILE.write_text(json.dumps(st, ensure_ascii=False, indent=2), "utf-8")
+            atomic_write_json(engine.PORTFOLIO_FILE, st)
+            write_studio_audit(self, "capital", "accepted", kind="add", amount=amt)
             return self._send_json({"ok": True, "msg": f"✅ 已无缝追加 ¥{amt:.0f} 元本金（历史战绩与保险箱完整保留）！"})
 
-        if self.path == "/api/upload_model":
-            raw_bytes = base64.b64decode(body.get("data_b64", ""))
-            tmp_p = MODEL_DIR / "upload_candidate.npz"
-            MODEL_DIR.mkdir(parents=True, exist_ok=True)
-            tmp_p.write_bytes(raw_bytes)
-            test_brain = engine.StdlibAlphaBrainV2(tmp_p)
-            if not test_brain.ready or test_brain.predict([0.0] * 20) is None:
-                tmp_p.unlink(missing_ok=True)
-                return self._send_json({"ok": False, "msg": "❌ 上传失败：该 .npz 模型维度或结构不合法，已拦截保护原模型！"})
+        if path == "/api/upload_model":
+            encoded = body.get("data_b64", "")
+            if not isinstance(encoded, str) or not encoded:
+                write_studio_audit(self, "upload_model", "rejected", reason="missing_data")
+                return self._send_json({"ok": False, "msg": "❌ 上传失败：缺少模型内容"}, status=400)
+            try:
+                raw_bytes = base64.b64decode(encoded, validate=True)
+            except (ValueError, TypeError):
+                write_studio_audit(self, "upload_model", "rejected", reason="invalid_base64")
+                return self._send_json({"ok": False, "msg": "❌ 上传失败：模型编码不是合法 Base64"}, status=400)
+            if len(raw_bytes) > MAX_MODEL_BYTES:
+                write_studio_audit(self, "upload_model", "rejected", reason="model_too_large")
+                return self._send_json({"ok": False, "msg": "❌ 上传失败：模型大小超出限制"}, status=413)
+            MODEL_QUARANTINE_DIR.mkdir(parents=True, exist_ok=True)
+            candidate = MODEL_QUARANTINE_DIR / f"quant_alpha_edge.{uuid.uuid4().hex}.npz"
+            candidate.write_bytes(raw_bytes)
+            valid, message = validate_model_candidate(candidate)
+            if not valid:
+                candidate.unlink(missing_ok=True)
+                write_studio_audit(self, "upload_model", "rejected", reason=message)
+                return self._send_json({"ok": False, "msg": f"❌ 上传失败：{message}，已拦截保护原模型！"}, status=400)
+            if not _model_approval_enabled(body):
+                write_studio_audit(self, "upload_model", "quarantined", reason="approval_required")
+                return self._send_json({
+                    "ok": True,
+                    "quarantined": True,
+                    "requires_approval": True,
+                    "msg": "✅ 模型已通过 schema 校验并隔离保存，需显式批准开关后才会替换生产模型",
+                }, status=202)
             target_p = MODEL_DIR / "quant_alpha_edge.npz"
-            if target_p.is_file():
-                shutil.copy2(target_p, MODEL_DIR / "quant_alpha_edge.backup.npz")
-            shutil.move(str(tmp_p), str(target_p))
+            backup_p = MODEL_DIR / "quant_alpha_edge.backup.npz"
+            try:
+                if target_p.is_file():
+                    shutil.copy2(target_p, backup_p)
+                os.replace(str(candidate), str(target_p))
+            except Exception as exc:
+                candidate.unlink(missing_ok=True)
+                write_studio_audit(self, "upload_model", "error", reason="replace_failed")
+                return self._send_json({"ok": False, "msg": f"❌ 模型替换失败，生产模型保持不变: {exc}"}, status=500)
             _DEMO_TRADES_CACHE.clear()
-            return self._send_json({"ok": True, "msg": "🎉 新模型校验通过并已完成热替换升级（旧模型已自动备份）！"})
+            write_studio_audit(self, "upload_model", "accepted", approved=True)
+            return self._send_json({"ok": True, "msg": "🎉 新模型校验通过并已完成批准替换（旧模型已自动备份）！"})
 
         self.send_error(404)
 
@@ -1448,12 +1901,14 @@ def _bg_market_daemon() -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="DeepQuant V5 全中文可视化智能量化软件")
-    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--host", default=None, help="监听地址，默认 127.0.0.1，可由 DEEPQUANT_STUDIO_HOST 覆盖")
     ap.add_argument("--port", type=int, default=8899)
     args = ap.parse_args()
+    host = configured_studio_host(args.host)
+    validate_studio_bind(host)
     _load_instant_fallback_from_audit_cache()
     threading.Thread(target=_bg_market_daemon, daemon=True).start()
-    srv = ThreadingHTTPServer((args.host, args.port), StudioHandler)
+    srv = BoundedStudioServer((host, args.port), StudioHandler, max_workers=8, request_timeout=0.8)
     print(f"🚀 DeepQuant Studio 可视化量化软件已瞬时就绪: http://127.0.0.1:{args.port}", flush=True)
     srv.serve_forever()
 
