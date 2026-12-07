@@ -33,9 +33,14 @@ from v15_tail_risk_shield import V15TailRiskShield
 print('✅ python -S 纯标准库 V15 三大件全部导入成功！')
 "
 
-echo "=== [3/3] 启动跨 ROCm/CUDA/CPU 自适应 EXP01 压测与衍生品采集 ==="
+echo "=== [3/4] 启动跨 ROCm/CUDA/CPU 自适应 EXP01 尾部护盾与离散化高原压测 ==="
 python3 -u deepquant-ota-feed/workers/cloud_gpu_exp01_v15_validator.py \
   --cache-path deepquant-ota-feed/v15_ml/okx_24month_17520h_cache.json.gz \
   --out-dir "${WORK_BASE}/deepquant_exp01_out"
 
-echo "=== 全部完成！报告位置: ${WORK_BASE}/deepquant_exp01_out/EXP01_V15_CLOUD_REPORT.json ==="
+echo "=== [4/4] 启动跨 ROCm/CUDA/CPU 自适应 EXP02 Meta-Labeling 严谨 CPCV 验真 ==="
+python3 -u deepquant-ota-feed/workers/cloud_gpu_exp02_v15_metalabel_trainer.py \
+  --cache-path deepquant-ota-feed/v15_ml/okx_24month_17520h_cache.json.gz \
+  --out-dir "${WORK_BASE}/deepquant_exp02_out"
+
+echo "=== 全部完成！报告位置: ${WORK_BASE}/deepquant_exp01_out & ${WORK_BASE}/deepquant_exp02_out ==="
