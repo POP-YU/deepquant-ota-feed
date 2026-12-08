@@ -1974,23 +1974,7 @@ def rebalance_v14_tri_core_portfolio(
         else:
             state.pop("xs_neutral_book", None)
 
-    v15_enabled = os.environ.get("DQ_V15_ENABLE", "1").strip().lower() not in ("0", "false", "no", "off")
-    if v15_enabled:
-        try:
-            from v15_five_core_engine import DeepQuantV15FiveCoreEngine as _ActiveQuantEngine
-        except Exception:
-            from v14_all_weather_cta_engine import DeepQuantV14TriCoreEngine as _ActiveQuantEngine
-            v15_enabled = False
-    else:
-        from v14_all_weather_cta_engine import DeepQuantV14TriCoreEngine as _ActiveQuantEngine
-
-    v15_exec_opt = None
-    if v15_enabled:
-        try:
-            from smart_execution_optimizer import SmartExecutionOptimizer
-            v15_exec_opt = SmartExecutionOptimizer(usd_cny_rate=USD_CNY_RATE)
-        except Exception:
-            v15_exec_opt = None
+    from v14_all_weather_cta_engine import DeepQuantV14TriCoreEngine
 
     v14_book = state.setdefault("v14_tri_core", {
         "last_closed_bar_ts": 0,
@@ -2090,11 +2074,8 @@ def rebalance_v14_tri_core_portfolio(
     if pending_positions or okx.needs_reconciliation:
         return f"紧急平仓或副作用请求待对账锁定 | 在线{len(positions)}仓", missing_held_quotes
 
-    # 2. [P0-3] 严格 10 币共同完结 1H 时间戳内连接对齐 (`common_ts`) + `bar_ts_ms` 透传 (V15 五核+尾盾默认启用)
-    if v15_enabled:
-        eng = _ActiveQuantEngine(max_total_leverage=1.0, min_order_usdt=6.8, usd_cny_rate=USD_CNY_RATE)
-    else:
-        eng = _ActiveQuantEngine(max_total_leverage=1.0, min_order_usdt=6.8)
+    # 2. [P0-3] 严格 10 币共同完结 1H 时间戳内连接对齐 (`common_ts`) + `bar_ts_ms` 透传
+    eng = DeepQuantV14TriCoreEngine(max_total_leverage=1.0, min_order_usdt=6.8)
     eng.load_state(v14_book.get("engine_state") or {})
 
     all_10_syms = list(eng.CRYPTO_9) + [eng.GOLD_SYM]
@@ -2109,16 +2090,13 @@ def rebalance_v14_tri_core_portfolio(
                 m_k = mkts[s_k]
                 idx_map = {t_v: i_v for i_v, t_v in enumerate(m_k["ts"])}
                 ix = [idx_map[t_v] for t_v in common_ts_list]
-                pack_entry: Dict[str, List[float]] = {
+                ohlc_pack[s_k] = {
                     "ts": common_ts_list,
                     "open": [m_k["o"][i_v] for i_v in ix],
                     "high": [m_k["h"][i_v] for i_v in ix],
                     "low": [m_k["l"][i_v] for i_v in ix],
                     "close": [m_k["c"][i_v] for i_v in ix],
                 }
-                if isinstance(m_k.get("v"), list) and len(m_k["v"]) == len(m_k["c"]):
-                    pack_entry["volume"] = [m_k["v"][i_v] for i_v in ix]
-                ohlc_pack[s_k] = pack_entry
 
     account_usdt = max(10.0, tradable_eq / USD_CNY_RATE)
     prev_bar_ts = int(v14_book.get("last_closed_bar_ts") or 0)
@@ -2142,10 +2120,8 @@ def rebalance_v14_tri_core_portfolio(
         if tot_g > eng.max_total_leverage:
             raw_comb = {s_c: v * (eng.max_total_leverage / tot_g) for s_c, v in raw_comb.items()}
         v14_book["engine_state"] = eng.dump_state()
-        v14_book["raw_comb_weights"] = dict(getattr(eng, "last_raw_comb", None) or raw_comb)
+        v14_book["raw_comb_weights"] = dict(raw_comb)
         v14_book["target_weights"] = {k: round(v, 6) for k, v in target_w.items()}
-        if v15_enabled and hasattr(eng, "last_v15_diag"):
-            v14_book["v15_diag"] = dict(eng.last_v15_diag)
         v14_book["last_closed_bar_ts"] = common_bar_ts
         v14_book["last_account_usdt"] = round(account_usdt, 2)
     elif cap_changed and v14_book.get("raw_comb_weights"):
@@ -2245,26 +2221,6 @@ def rebalance_v14_tri_core_portfolio(
             continue
         if (a1 - b1) / max(b1, 1e-8) * 10000.0 >= (22.0 if sym_t == "XAUT-USDT" else 16.0):
             continue
-        if v15_exec_opt is not None:
-            try:
-                _plan_id = f"{sym_t}-SWAP" if (side_t == "SHORT" and sym_t != "XAUT-USDT") else sym_t
-                _book_l1 = {"bids": [[b1, max(1.0, float(mkts[sym_t].get("depth_usd", 5000.0) or 5000.0) / max(b1, 1e-8))]], "asks": [[a1, max(1.0, float(mkts[sym_t].get("depth_usd", 5000.0) or 5000.0) / max(a1, 1e-8))]]}
-                _ex_plan = v15_exec_opt.optimize(
-                    _plan_id,
-                    "buy" if side_t == "LONG" else "sell",
-                    target_usdt=want_rmb / USD_CNY_RATE,
-                    orderbook=_book_l1,
-                    fund_tier_rmb=tradable_eq,
-                )
-                v14_book.setdefault("v15_exec_plans", {})[sym_t] = {
-                    "status": _ex_plan.get("status"),
-                    "route": _ex_plan.get("route"),
-                    "slices": _ex_plan.get("slices"),
-                }
-                if _ex_plan.get("status") in ("HOLD_IN_DEADZONE", "SKIP_BELOW_MIN_SZ"):
-                    continue
-            except Exception:
-                pass
         avail_free = max(0.0, float(state["cash_rmb"]) + float(state.get("earn_subscribed_rmb", 0.0)) - locked_vault)
         alloc_t = round(min(want_rmb, avail_free * 0.94), 2)
         if alloc_t < 49.0:
