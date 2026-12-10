@@ -294,14 +294,15 @@ def simulate_slow_carry_v2_strict_minsz(
             min_qty_eff = max(flt["min_qty"], flt["min_notional"] / max(px, 1e-12))
             step = flt["step_qty"]
 
-            # Hysteresis rule (Claude frozen spec)
+            # Hysteresis rule (Claude frozen spec) using continuous raw_q so unexecuted gap
+            # is naturally preserved in (raw_q - pos[c]) without double-counting oscillation!
             raw_q = raw_target_q[c]
             if raw_q < 0.5 * min_qty_eff:
                 tgt_q = 0.0
             elif raw_q < 1.0 * min_qty_eff:
                 tgt_q = pos[c]  # hold current to prevent churn
             else:
-                tgt_q = floor_step(raw_q, step)
+                tgt_q = raw_q
 
             # Only consider rebalance if entry/exit or >3% drift (slow carry discipline)
             is_switch = (pos[c] == 0.0 and tgt_q > 0.0) or (pos[c] > 0.0 and tgt_q == 0.0)
@@ -309,7 +310,7 @@ def simulate_slow_carry_v2_strict_minsz(
             if not is_switch and drift < 0.03:
                 continue
 
-            desired_delta = (tgt_q - pos[c]) + resid[c]
+            desired_delta = tgt_q - pos[c]
             abs_d = abs(desired_delta)
 
             # Full exit bypasses 1.2x buffer if current pos itself satisfies minSz
@@ -327,11 +328,11 @@ def simulate_slow_carry_v2_strict_minsz(
                     resid[c] = desired_delta - exec_delta
                 else:
                     skipped_small += 1
-                    resid[c] = float(np.clip(desired_delta, -2.0 * min_qty_eff, 2.0 * min_qty_eff))
+                    resid[c] = desired_delta
                     continue
             else:
                 skipped_small += 1
-                resid[c] = float(np.clip(desired_delta, -2.0 * min_qty_eff, 2.0 * min_qty_eff))
+                resid[c] = desired_delta
                 continue
 
             # Pre-order HARD ASSERT (guarantees violations == 0 structurally!)
@@ -714,10 +715,10 @@ def build_candidate_gates(
     # (c) Taker_ratio 24h orderflow z-score: log(taker_buy / taker_sell) = log(tr / (1 - tr))
     tr_clip = np.clip(taker_ratio.astype(np.float64), 0.05, 0.95)
     log_tb_ts = np.log(tr_clip / (1.0 - tr_clip))  # (T, 9)
-    # Causal 24h rolling mean per coin
+    # Causal 24h rolling mean per coin (strictly <= t-1)
     csum = np.vstack([np.zeros((1, 9)), np.cumsum(log_tb_ts, axis=0)])
     tf24 = np.zeros((T, 9), dtype=np.float64)
-    tf24[24:] = (csum[24:] - csum[:-24]) / 24.0
+    tf24[24:] = (csum[24:-1] - csum[:-25]) / 24.0
     # Market-wide taker flow (equal-weight across 9 coins) + causal 168h z-score
     tf_mkt = np.mean(tf24, axis=1)
     z_taker_mkt = np.zeros(T, dtype=np.float64)
