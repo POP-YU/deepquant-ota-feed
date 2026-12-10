@@ -124,6 +124,13 @@ def locate_cache(explicit: Optional[str]) -> Path:
 
 def load_aligned_panel(cache_path: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Load 10-coin aligned close[T,10], open[T,10], ts[T] arrays strictly in float64."""
+    if str(cache_path).endswith(".npz"):
+        z = np.load(cache_path)
+        return (
+            np.asarray(z["ts"], dtype=np.int64),
+            np.asarray(z["opens"], dtype=np.float64),
+            np.asarray(z["closes"], dtype=np.float64),
+        )
     if str(cache_path).endswith(".gz"):
         with gzip.open(cache_path, "rt", encoding="utf-8") as f:
             raw = json.load(f)
