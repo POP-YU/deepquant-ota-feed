@@ -1,19 +1,19 @@
 {
-  "updated_at_utc": "2026-12-09T21:24:55Z",
+  "updated_at_utc": "2026-12-10T10:32:03Z",
   "corpus_scale": {
-    "pure_quant_videos": 482,
-    "real_comments_and_nested_replies": 489,
+    "pure_quant_videos": 456,
+    "real_comments_and_nested_replies": 498,
     "quant_open_source_repos": 75
   },
   "empirical_verdicts_for_deepquant_v5": [
     {
       "controversy": "B300/8卡本地上T大模型 vs 轻量数学特征状态机",
-      "crowd_evidence": "全网 51 处视频/评论实锤接大模型API实盘延迟高、幻觉重且算总账倒亏Token费",
+      "crowd_evidence": "全网 48 处视频/评论实锤接大模型API实盘延迟高、幻觉重且算总账倒亏Token费",
       "deepquant_enforcement": "坚持 0 Token 费纯标准库 20 维微观量价蒸馏网 (<70KB)，推理微秒级，全年 API 成本 0.00 元"
     },
     {
       "controversy": "大行情一根巨震量化死一片 & IOC取消/GTC挂着止损失效",
-      "crowd_evidence": "全网 38 处血案证实杠杆合约+普通限价止损在插针巨震时直接穿仓",
+      "crowd_evidence": "全网 34 处血案证实杠杆合约+普通限价止损在插针巨震时直接穿仓",
       "deepquant_enforcement": "现货/1x零杠杆绝不爆仓 + 服务端 mark 标记价触发市价全平 + 平仓前强制先撤单释放 ordFrozen 防 51008 + 三单原子回滚"
     },
     {
@@ -23,7 +23,7 @@
     },
     {
       "controversy": "小资金（500元~2000元）起步如何平滑扩容至 1万~5万元+",
-      "crowd_evidence": "全网 24 处小账户实盘验证小资金死于赌高倍翻仓或分散买太多碎币无法卖出",
+      "crowd_evidence": "全网 20 处小账户实盘验证小资金死于赌高倍翻仓或分散买太多碎币无法卖出",
       "deepquant_enforcement": "500~2000元阶段单币聚焦高流动性主流币+余币宝底仓；1万~5万阶段自动解锁多币低相关轮动+黄金(XAUT)宏观对冲+40%利润保险箱"
     }
   ]
