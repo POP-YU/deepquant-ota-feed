@@ -139,15 +139,19 @@ def load_aligned_panel(cache_path: Path) -> Tuple[np.ndarray, np.ndarray, np.nda
         if entry is None:
             raise KeyError(f"缓存缺少品种 {sym}")
         m: Dict[int, Tuple[float, float]] = {}
-        if isinstance(entry, dict) and "ts" in entry:
-            tss = entry["ts"]
-            os_ = entry.get("o") or entry.get("open") or entry.get("c") or entry.get("close")
-            cs_ = entry.get("c") or entry.get("close")
-            for t, o, c in zip(tss, os_, cs_):
-                ti = int(t)
-                of, cf = float(o), float(c)
-                if math.isfinite(of) and math.isfinite(cf) and of > 0 and cf > 0:
-                    m[ti] = (of, cf)
+        if isinstance(entry, dict):
+            entry_l = {str(k).lower(): v for k, v in entry.items()}
+            tss = entry_l.get("ts") or entry_l.get("t") or entry_l.get("timestamp")
+            os_ = entry_l.get("o") or entry_l.get("open") or entry_l.get("c") or entry_l.get("close")
+            cs_ = entry_l.get("c") or entry_l.get("close")
+            if tss and cs_:
+                if not os_:
+                    os_ = cs_
+                for t, o, c in zip(tss, os_, cs_):
+                    ti = int(t)
+                    of, cf = float(o), float(c)
+                    if math.isfinite(of) and math.isfinite(cf) and of > 0 and cf > 0:
+                        m[ti] = (of, cf)
         elif isinstance(entry, list):
             for row in entry:
                 if isinstance(row, (list, tuple)) and len(row) >= 5:
