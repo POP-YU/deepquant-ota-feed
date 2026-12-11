@@ -1,24 +1,24 @@
 {
-  "updated_at_utc": "2026-12-10T10:32:03Z",
+  "updated_at_utc": "2026-12-11T05:59:24Z",
   "corpus_scale": {
-    "pure_quant_videos": 456,
-    "real_comments_and_nested_replies": 498,
+    "pure_quant_videos": 486,
+    "real_comments_and_nested_replies": 489,
     "quant_open_source_repos": 75
   },
   "empirical_verdicts_for_deepquant_v5": [
     {
       "controversy": "B300/8卡本地上T大模型 vs 轻量数学特征状态机",
-      "crowd_evidence": "全网 48 处视频/评论实锤接大模型API实盘延迟高、幻觉重且算总账倒亏Token费",
+      "crowd_evidence": "全网 53 处视频/评论实锤接大模型API实盘延迟高、幻觉重且算总账倒亏Token费",
       "deepquant_enforcement": "坚持 0 Token 费纯标准库 20 维微观量价蒸馏网 (<70KB)，推理微秒级，全年 API 成本 0.00 元"
     },
     {
       "controversy": "大行情一根巨震量化死一片 & IOC取消/GTC挂着止损失效",
-      "crowd_evidence": "全网 34 处血案证实杠杆合约+普通限价止损在插针巨震时直接穿仓",
+      "crowd_evidence": "全网 31 处血案证实杠杆合约+普通限价止损在插针巨震时直接穿仓",
       "deepquant_enforcement": "现货/1x零杠杆绝不爆仓 + 服务端 mark 标记价触发市价全平 + 平仓前强制先撤单释放 ordFrozen 防 51008 + 三单原子回滚"
     },
     {
       "controversy": "震荡期硬条件频繁触发导致给交易所打工（胜率从85%跌至50%）",
-      "crowd_evidence": "全网 51 处评论指出窄幅垃圾时间过度交易被双边摩擦吃光利润",
+      "crowd_evidence": "全网 60 处评论指出窄幅垃圾时间过度交易被双边摩擦吃光利润",
       "deepquant_enforcement": "四象限变色龙状态机识别窄幅无序震荡直接空仓转入余币宝生息，2.5bps 穿透惩罚审计下手续费占比压低至 5.3%"
     },
     {
