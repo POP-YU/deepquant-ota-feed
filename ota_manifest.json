@@ -1,10 +1,10 @@
 {
   "version": "9.0.12",
   "brain_generation": 12,
-  "release_serial": 1797610980,
+  "release_serial": 1797631975,
   "public_key_id": "deepquant-release-2026",
   "signature": "",
-  "published_at_utc": "2026-12-18T16:23:00Z",
+  "published_at_utc": "2026-12-18T22:12:55Z",
   "files": {
     "models/quant_alpha_edge.npz": {
       "sha256": "a89c41021b04dc71a498ee430590c797aca0a3cd7455c962c7ab754cc2614b29",
@@ -39,12 +39,12 @@
       "size": 325
     },
     "intel_vault/quant_strategy_signals.json": {
-      "sha256": "b0a7b266395375c7776733bfde3f19a48095e231476b68af34cc7372ed82fc39",
+      "sha256": "095dc2a1efa6bdaac42237221c359c6b7112599b1a5595c2f1eab5f833aa5f46",
       "size": 1842
     },
     "intel_vault/omni_harvest_latest.json": {
-      "sha256": "0463cc0c63b8efbde92c2721a548e1beedb327a1f5e3d6f35603498adde0a261",
-      "size": 482181
+      "sha256": "17584cbe503cdfa3546ae6a42b2e979f4ebe5520efe3a664bc2ddb5e91b9a4a7",
+      "size": 484232
     },
     "models/V14_24MONTH_INSTITUTIONAL_AUDIT.json": {
       "sha256": "66d13a92783e5ad1c9ac9135d409f1fc1994fe3023886d065f500d1e6bb7fadc",

@@ -1,8 +1,8 @@
 {
-  "updated_at_utc": "2026-12-18T16:22:47Z",
+  "updated_at_utc": "2026-12-18T22:12:39Z",
   "corpus_scale": {
-    "pure_quant_videos": 496,
-    "real_comments_and_nested_replies": 456,
+    "pure_quant_videos": 476,
+    "real_comments_and_nested_replies": 493,
     "quant_open_source_repos": 75
   },
   "empirical_verdicts_for_deepquant_v5": [
@@ -13,7 +13,7 @@
     },
     {
       "controversy": "大行情一根巨震量化死一片 & IOC取消/GTC挂着止损失效",
-      "crowd_evidence": "全网 42 处血案证实杠杆合约+普通限价止损在插针巨震时直接穿仓",
+      "crowd_evidence": "全网 38 处血案证实杠杆合约+普通限价止损在插针巨震时直接穿仓",
       "deepquant_enforcement": "现货/1x零杠杆绝不爆仓 + 服务端 mark 标记价触发市价全平 + 平仓前强制先撤单释放 ordFrozen 防 51008 + 三单原子回滚"
     },
     {
